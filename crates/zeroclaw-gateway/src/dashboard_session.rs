@@ -3901,7 +3901,7 @@ mod tests {
                 let read = crate::session_history::query(&state, "signed-history", None)
                     .await.unwrap().unwrap();
                 let page = read.query.read_page(
-                    read.stream.clone(), EventCursor::beginning(read.stream.clone()), None, 100,
+                    read.stream, EventCursor::beginning(read.stream), None, 100,
                 ).await.unwrap();
                 let root = &page.events[0];
                 assert!(matches!(&root.body.data, EventData::SessionStarted { owner_principal_id: Some(owner), .. }
@@ -3912,7 +3912,7 @@ mod tests {
                     principal_id: session.principal().id.0.clone(),
                 });
                 let PayloadRead::Present(payload) = read.query.read_payload(
-                    read.stream.clone(), zeroclaw_kernel::session::query::PayloadSelector {
+                    read.stream, zeroclaw_kernel::session::query::PayloadSelector {
                         event_sequence: binding.sequence, reference_path: vec![0],
                     },
                 ).await.unwrap() else { panic!("binding present") };

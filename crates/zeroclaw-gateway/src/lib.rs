@@ -11663,7 +11663,7 @@ data: [DONE]\n\n";
                     let page = query
                         .query
                         .read_page(
-                            query.stream.clone(),
+                            query.stream,
                             EventCursor::beginning(query.stream),
                             None,
                             256,
@@ -11739,8 +11739,8 @@ data: [DONE]\n\n";
             let page = native
                 .query
                 .read_page(
-                    native.stream.clone(),
-                    EventCursor::beginning(native.stream.clone()),
+                    native.stream,
+                    EventCursor::beginning(native.stream),
                     None,
                     256,
                 )
@@ -11821,8 +11821,8 @@ data: [DONE]\n\n";
             let page = native
                 .query
                 .read_page(
-                    native.stream.clone(),
-                    EventCursor::beginning(native.stream.clone()),
+                    native.stream,
+                    EventCursor::beginning(native.stream),
                     None,
                     256,
                 )

@@ -38,7 +38,7 @@ fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
                     .is_file()
             );
             assert_eq!(
-                installation::session_ids(directory.path(), NativeBackend::Sqlite)
+                installation::root_streams(directory.path(), NativeBackend::Sqlite)
                     .expect("families")
                     .len(),
                 1
@@ -81,12 +81,12 @@ fn transcript_wrappers_migrate_to_public_ids_and_creation_sources() {
                     .unwrap();
                 assert_eq!(row.creation_source.as_deref(), Some(source));
                 assert_eq!(row.first_user_preview.as_deref(), Some(old_key));
-                let head = store.head(&row.session_id).unwrap();
+                let head = store.head(&row.stream_id).unwrap();
                 assert!(head.sequence > 0);
                 if old_key != id {
                     assert_eq!(
                         store
-                            .head(&SessionId::parse(old_key).unwrap())
+                            .head(&SessionStreamId::from_key(old_key).unwrap())
                             .unwrap()
                             .sequence,
                         0
@@ -309,9 +309,9 @@ fn sqlite_message_timestamps_survive_upgrade_to_each_native_backend() {
         drop(source);
         upgrade_installation(directory.path(), target, |_| "fixture".into()).expect("upgrade");
         let store = open_event_store(directory.path(), target.name()).expect("store");
-        let stream = session_id("gw_clocks").expect("stream");
+        let stream = stream_id("gw_clocks").expect("stream");
         let page = store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 100)
             .expect("events");
         let times = page
             .events
@@ -361,9 +361,9 @@ fn legacy_timestamp_prefixes_stay_literal_during_sqlite_and_jsonl_upgrade() {
             drop(source);
             upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
             let store = open_event_store(directory.path(), target.name()).unwrap();
-            let stream = session_id("gw_fixture").unwrap();
+            let stream = stream_id("gw_fixture").unwrap();
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 100)
                 .unwrap();
             let context = page.events.iter().rev().find(|event| {
                 matches!(&event.body.data, EventData::ContextProjectionCreated { reason_key, .. } if reason_key == "legacy_import")
@@ -428,9 +428,9 @@ fn legacy_tool_metadata_survives_storage_upgrade_and_context_reconstruction() {
             drop(source);
             upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
             let store = open_event_store(directory.path(), target.name()).unwrap();
-            let stream = session_id("gw_fixture").unwrap();
+            let stream = stream_id("gw_fixture").unwrap();
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 100)
                 .unwrap();
             let projection = page.events.iter().find(|event| matches!(
                 &event.body.data,
@@ -579,10 +579,10 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
             SessionRestore::Killed
         ));
         assert_eq!(current.list_sessions().unwrap().len(), 1);
-        let stream = session_id("live").unwrap();
+        let stream = stream_id("live").unwrap();
         let store = open_event_store(directory.path(), target.name()).unwrap();
         let root = store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 100)
             .unwrap();
         let mut recovered = Vec::new();
         let mut checkpoint_found = false;
@@ -684,9 +684,9 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
 }
 
 fn imported_count(directory: &Path, target: NativeBackend) -> usize {
-    let catalog = installation::session_ids(directory, target).expect("catalog");
+    let catalog = installation::root_streams(directory, target).expect("catalog");
     let stream = catalog
-        .get("fixture")
+        .get(&stream_id("fixture").expect("root stream").to_string())
         .expect("read-visible imported family");
     let store = open_event_store(directory, target.name()).expect("native store");
     let receipt = store
@@ -859,10 +859,11 @@ fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
     for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
         let directory = tempfile::tempdir().unwrap();
         upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
-        let stream = session_id("registration").unwrap();
+        let stream = stream_id("registration").unwrap();
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from("registration"),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: Some(zeroclaw_api::principal::PrincipalId("owner".into())),
@@ -876,8 +877,8 @@ fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
         let store = open_event_store(directory.path(), target.name()).unwrap();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "root".into(),
                 events: vec![root],
                 payloads: vec![],
@@ -987,12 +988,12 @@ fn interrupted_upgrade_resumes_chunks_and_partial_backup_renames() {
 fn native_sqlite_reopens_without_rewriting_events_and_future_schema_is_refused() {
     let directory = tempfile::tempdir().expect("directory");
     let store = SqliteEventStore::open(directory.path()).expect("store");
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     store
         .append_batch(super::super::tests::request(&stream, "root", 0))
         .expect("root");
     let before = store
-        .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+        .read_page(&stream, &EventCursor::beginning(stream), None, 10)
         .expect("before")
         .raw_events;
     drop(store);
@@ -1001,7 +1002,7 @@ fn native_sqlite_reopens_without_rewriting_events_and_future_schema_is_refused()
     assert_eq!(
         before,
         store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
             .expect("after")
             .raw_events
     );
@@ -1032,7 +1033,7 @@ fn legacy_history_larger_than_a_commit_and_a_single_fragment_is_preserved() {
         upgrade_installation(directory.path(), target, |_| "fixture".into())
             .expect("bounded upgrade");
         let store = open_event_store(directory.path(), target.name()).expect("store");
-        let stream = session_id("large").expect("stream");
+        let stream = stream_id("large").expect("stream");
         let receipt = store
             .lookup_receipt(&stream, &format!("legacy-family-import:{stream}"))
             .expect("receipt")

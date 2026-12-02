@@ -124,13 +124,13 @@ impl NativeSessionHub {
                     if !record.running {
                         continue;
                     }
-                    let mut root = record.session_id;
+                    let mut root = record.stream_id;
                     let mut visited = std::collections::HashSet::new();
                     loop {
-                        anyhow::ensure!(visited.insert(root.clone()), "cyclic session derivation");
+                        anyhow::ensure!(visited.insert(root), "cyclic session derivation");
                         let page = catalog.store().read_page(
                             &root,
-                            &EventCursor::beginning(root.clone()),
+                            &EventCursor::beginning(root),
                             None,
                             1,
                         )?;
@@ -152,7 +152,7 @@ impl NativeSessionHub {
                             matches!(parent.body.data, EventData::ChildInvocationRequested { .. }),
                             "invalid child origin"
                         );
-                        root = parent.session_id;
+                        root = parent.stream_id;
                     }
                     roots.insert(root);
                 }
@@ -164,12 +164,11 @@ impl NativeSessionHub {
             let store = tokio::task::spawn_blocking({
                 let directory = directory.clone();
                 let stores = stores.clone();
-                let stream = stream.clone();
                 move || -> anyhow::Result<_> {
-                    let Some(lease) = zeroclaw_infra::session_events::ownership::SessionExecutionLease::try_acquire(&directory, stream.as_str())? else {
+                    let Some(lease) = zeroclaw_infra::session_events::ownership::SessionExecutionLease::try_acquire(&directory, &stream.to_string())? else {
                         return Ok(None);
                     };
-                    Ok(Some(stores.open_session(&directory, stream.as_str(), Some(Arc::new(lease)))?))
+                    Ok(Some(stores.open_session(&directory, &stream.to_string(), Some(Arc::new(lease)))?))
                 }
             }).await??;
             if let Some(store) = store {
@@ -200,7 +199,8 @@ impl NativeSessionHub {
             .or_default()
             .clone();
         let mut session_owner = slot.lock().await;
-        let stream = zeroclaw_api::session_events::SessionId::parse(session_id.to_owned())?;
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?;
         let branch = BranchId::parse(format!("branch-{stream}"))?;
         // The identity is bound before physical initialization and every later
         // read/command rechecks the host's current authority.
@@ -211,11 +211,15 @@ impl NativeSessionHub {
             zeroclaw_kernel::session::query::SessionAccess::Write,
         )?;
         if let Some(owner) = session_owner.as_ref().cloned() {
-            let record = catalog_record(directory.clone(), stream.clone(), self.stores.clone())
+            let record = catalog_record(directory.clone(), stream, self.stores.clone())
                 .await?
                 .ok_or_else(|| anyhow::Error::msg("native source missing"))?;
             anyhow::ensure!(
                 record.owning_agent.as_deref() == Some(alias.as_str())
+                    && record
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == session_id)
                     && !record.closed
                     && !record.deleted,
                 "native owning agent differs"
@@ -228,7 +232,7 @@ impl NativeSessionHub {
         let stores = self.stores.clone();
         let initialize_session_id = session_id.clone();
         let creation_source = creation_source.to_owned();
-        let initialize_stream = stream.clone();
+        let initialize_stream = stream;
         let owner_principal_id = match &subject {
             EventActor::Principal { principal_id } => authority
                 .session_owner(&PrincipalId(principal_id.clone()))
@@ -252,6 +256,7 @@ impl NativeSessionHub {
                     );
                     let store = open_event_store(&directory, backend.name())?;
                     seed::SessionSeed {
+                        session_id: SessionId::parse(initialize_session_id.clone())?,
                         source: &creation_source,
                         alias: &alias,
                         actor,
@@ -275,6 +280,10 @@ impl NativeSessionHub {
                     .ok_or_else(|| anyhow::Error::msg("native source missing"))?;
                 anyhow::ensure!(
                     record.owning_agent.as_deref() == Some(alias.as_str())
+                        && record
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == initialize_session_id)
                         && !record.closed
                         && !record.deleted,
                     "native owning agent differs"
@@ -286,7 +295,7 @@ impl NativeSessionHub {
             zeroclaw_infra::session_events::search::FullTextSearch,
         )));
         owner
-            .recover_session(stream.clone(), Arc::new(ExclusiveSessionRecovery))
+            .recover_session(stream, Arc::new(ExclusiveSessionRecovery))
             .await?;
         *session_owner = Some(Arc::clone(&owner));
         Ok(Arc::new(
@@ -318,8 +327,9 @@ impl NativeSessionHub {
                     let Some(catalog) = SessionCatalog::open(&directory, &stores)? else {
                         return Ok(None);
                     };
-                    let stream =
-                        zeroclaw_api::session_events::SessionId::parse(session_id.clone())?;
+                    let stream = zeroclaw_api::session_events::SessionStreamId::from_key(
+                        session_id.clone(),
+                    )?;
                     catalog
                         .query()
                         .summary(&stream)?
@@ -396,7 +406,7 @@ impl EngineSessionSource for NativeSessionHub {
                 right
                     .last_activity
                     .cmp(&left.last_activity)
-                    .then_with(|| left.head.session_id.cmp(&right.head.session_id))
+                    .then_with(|| left.head.stream_id.cmp(&right.head.stream_id))
             });
             visible.truncate(limit);
             // Revalidate immediately before disclosing the selected records.
@@ -418,6 +428,8 @@ impl EngineSessionSource for NativeSessionHub {
                 .index_records()?
                 .into_iter()
                 .map(|record| record.session_id.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect())
         })
         .await?
@@ -441,6 +453,8 @@ impl EngineSessionSource for NativeSessionHub {
                 .into_iter()
                 .filter(|record| record.creation_source.as_deref() == Some(&creation_source))
                 .map(|record| record.session_id.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect())
         })
         .await??;
@@ -471,7 +485,7 @@ impl EngineSessionSource for NativeSessionHub {
                 stores.open_session(&store_directory, &session_id, Some(Arc::new(lease)))
             })
             .await??;
-            let stream = store.session_id().clone();
+            let stream = *store.stream_id();
             let owner = Arc::new(SessionCoordinator::new(Arc::new(store)));
             let summary = owner
                 .query_actor(
@@ -480,11 +494,11 @@ impl EngineSessionSource for NativeSessionHub {
                     },
                     Arc::new(InternalDescriptorRead),
                 )
-                .summary(stream.clone())
+                .summary(stream)
                 .await?;
             if !summary.closed && !summary.running && summary.last_activity < before_millis {
                 let event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::SessionClosed {
                         reason_key: "session_ttl_expired".into(),
                     },
@@ -494,8 +508,8 @@ impl EngineSessionSource for NativeSessionHub {
                 )?;
                 owner
                     .append_async(AppendRequest {
-                        session_id: stream.clone(),
-                        expected_head: summary.head.clone(),
+                        stream_id: stream,
+                        expected_head: summary.head,
                         idempotency_key: format!(
                             "retention-close:{stream}:{}",
                             summary.head.sequence
@@ -515,7 +529,8 @@ impl EngineSessionSource for NativeSessionHub {
         session_id: String,
     ) -> anyhow::Result<Option<zeroclaw_kernel::session::engine::SessionDescriptor>> {
         let (directory, _) = self.prepare().await?;
-        let stream = zeroclaw_api::session_events::SessionId::parse(session_id.to_owned())?;
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?;
         let Some(record) = catalog_record(directory, stream, self.stores.clone()).await? else {
             return Ok(None);
         };
@@ -524,7 +539,7 @@ impl EngineSessionSource for NativeSessionHub {
             .owning_agent
             .ok_or_else(|| anyhow::Error::msg("native source owning agent missing"))?;
         Ok(Some(zeroclaw_kernel::session::engine::SessionDescriptor {
-            stream: record.head.session_id,
+            stream: record.head.stream_id,
             owning_agent,
             owner,
         }))
@@ -536,7 +551,8 @@ impl EngineSessionSource for NativeSessionHub {
         policy: Arc<dyn zeroclaw_kernel::session::query::SessionAccessPolicy>,
     ) -> anyhow::Result<Option<zeroclaw_kernel::session::engine::SessionReadHandle>> {
         let (directory, _) = self.prepare().await?;
-        let stream = zeroclaw_api::session_events::SessionId::parse(session_id.to_owned())?;
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?;
         policy.authorize(
             &principal,
             &stream,
@@ -547,7 +563,7 @@ impl EngineSessionSource for NativeSessionHub {
         };
         let query = owner.query(principal, policy.clone());
         if let Some(alias) = policy.session_agent_scope() {
-            let summary = query.summary(stream.clone()).await?;
+            let summary = query.summary(stream).await?;
             if summary.owning_agent.as_deref() != Some(alias) {
                 return Ok(None);
             }
@@ -605,7 +621,7 @@ struct ExclusiveSessionRecovery;
 impl zeroclaw_kernel::session::recovery::StreamExecutionLossVerifier for ExclusiveSessionRecovery {
     fn verify_stream_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, zeroclaw_kernel::session::SessionError> {
         PayloadRecord::json(
@@ -624,7 +640,7 @@ impl zeroclaw_kernel::session::recovery::StreamExecutionLossVerifier for Exclusi
 // resolver. It cannot be supplied by a transport caller or authorize execution.
 async fn catalog_record(
     directory: std::path::PathBuf,
-    stream: SessionId,
+    stream: SessionStreamId,
     stores: Arc<zeroclaw_infra::session_events::scoped::EventStorePool>,
 ) -> anyhow::Result<Option<zeroclaw_infra::session_events::catalog::Session>> {
     tokio::task::spawn_blocking(move || {
@@ -644,7 +660,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for InternalDescriptor
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        _stream: &SessionId,
+        _stream: &SessionStreamId,
         access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         if matches!(actor,EventActor::System {component} if component=="source_metadata_reader")
@@ -660,7 +676,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for InternalDescriptor
     fn authorize(
         &self,
         _principal: &PrincipalId,
-        _stream: &SessionId,
+        _stream: &SessionStreamId,
         _access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         Err(zeroclaw_kernel::session::SessionError::PermissionDenied(

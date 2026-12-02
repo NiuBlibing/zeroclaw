@@ -1512,7 +1512,7 @@ struct RpcHistoryAuthority {
     method: Method,
     target_agent: Option<String>,
     principal: zeroclaw_api::principal::PrincipalId,
-    stream: zeroclaw_api::session_events::SessionId,
+    stream: zeroclaw_api::session_events::SessionStreamId,
 }
 impl RpcHistoryAuthority {
     fn binding_evidence(
@@ -1620,7 +1620,7 @@ impl RpcHistoryAuthority {
     }
     fn check_scope(
         &self,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         let lease = self.admission.dispatcher.ctx.auth.hold_authority();
         self.check_scope_under(&lease, stream).map(|_| ())
@@ -1629,7 +1629,7 @@ impl RpcHistoryAuthority {
     fn check_scope_under(
         &self,
         lease: &crate::rpc::auth::AuthorityLease<'_>,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
     ) -> Result<Option<zeroclaw_api::grants::ResolvedGrants>, zeroclaw_kernel::session::SessionError>
     {
         if stream != &self.stream {
@@ -1664,7 +1664,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthorit
     fn authorize_reasoning(
         &self,
         actor: &zeroclaw_api::session_events::EventActor,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         use zeroclaw_kernel::session::query::SessionAccessPolicy;
         SessionAccessPolicy::authorize_actor(
@@ -1694,7 +1694,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthorit
     fn authorize(
         &self,
         principal: &zeroclaw_api::principal::PrincipalId,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
         access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         if principal != &self.principal
@@ -1729,7 +1729,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthorit
 impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
     fn tool_authority_evidence(
         &self,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
         name: &str,
     ) -> Result<serde_json::Value, zeroclaw_kernel::session::SessionError> {
         let lease = self.admission.dispatcher.ctx.auth.hold_authority();
@@ -1771,7 +1771,7 @@ impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
     ) -> Result<
         Arc<dyn zeroclaw_kernel::session::engine::EngineSessionAuthority>,
         zeroclaw_kernel::session::SessionError,
@@ -1780,7 +1780,7 @@ impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
             admission: self.admission.duplicate(),
             method: self.method,
             principal: self.principal.clone(),
-            stream: stream.clone(),
+            stream: *stream,
             target_agent: Some(target.into()),
         };
         child.current()?;
@@ -1800,11 +1800,11 @@ impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
                 "control handle cannot start effects".into(),
             ));
         }
-        self.check_scope(&intent.session_id)
+        self.check_scope(&intent.stream_id)
     }
     fn authorize_context(
         &self,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
         _branch: &zeroclaw_api::session_events::BranchId,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         self.check_scope(stream)
@@ -1815,7 +1815,7 @@ impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
         name: &str,
         _arguments: &Value,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
-        self.tool_authority_evidence(&intent.session_id, name)
+        self.tool_authority_evidence(&intent.stream_id, name)
             .map(|_| ())
     }
 }
@@ -1914,17 +1914,17 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscover
                     .map(|owner| owner.0.clone()),
             }),
             principal,
-            stream: summary.head.session_id.clone(),
+            stream: summary.head.stream_id,
             method: self.method,
         };
         use zeroclaw_kernel::session::query::SessionAccess;
-        reader.authorize_actor(actor, &summary.head.session_id, SessionAccess::Read)
+        reader.authorize_actor(actor, &summary.head.stream_id, SessionAccess::Read)
     }
 
     fn authorize(
         &self,
         _: &zeroclaw_api::principal::PrincipalId,
-        _: &zeroclaw_api::session_events::SessionId,
+        _: &zeroclaw_api::session_events::SessionStreamId,
         _: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         Err(zeroclaw_kernel::session::SessionError::PermissionDenied(
@@ -1938,14 +1938,14 @@ struct RpcHistoryReader {
     agent_alias: String,
     record: Option<crate::rpc::session::SessionRecord>,
     principal: zeroclaw_api::principal::PrincipalId,
-    stream: zeroclaw_api::session_events::SessionId,
+    stream: zeroclaw_api::session_events::SessionStreamId,
     method: Method,
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
     fn authorize_reasoning(
         &self,
         actor: &zeroclaw_api::session_events::EventActor,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         use zeroclaw_kernel::session::query::SessionAccessPolicy;
         SessionAccessPolicy::authorize_actor(
@@ -1974,7 +1974,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
     fn authorize(
         &self,
         principal: &zeroclaw_api::principal::PrincipalId,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
         access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         if principal != &self.principal
@@ -5804,7 +5804,7 @@ impl RpcDispatcher {
                     _ => None,
                 })
                 .unwrap_or_else(|| session_id.to_owned());
-            let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
@@ -6974,7 +6974,7 @@ impl RpcDispatcher {
                 method: Method::SessionPrompt,
                 target_agent: None,
                 principal: principal.clone(),
-                stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                     .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?,
             });
             Some(
@@ -7825,8 +7825,9 @@ impl RpcDispatcher {
                         "Native history requires authenticated admission",
                     )
                 })?;
-            let stream = zeroclaw_api::session_events::SessionId::parse(session_key.to_owned())
-                .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
+            let stream =
+                zeroclaw_api::session_events::SessionStreamId::from_key(session_key.to_owned())
+                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: admission.duplicate(),
                 method: Method::SessionPrompt,
@@ -9683,7 +9684,11 @@ impl RpcDispatcher {
             .map_err(native_history_read_error)?;
         let mut sessions = Vec::new();
         for summary in summaries {
-            let session_id = summary.head.session_id.to_string();
+            let session_id = summary
+                .session_id
+                .as_ref()
+                .ok_or_else(|| rpc_err(INTERNAL_ERROR, "logical session identity missing"))?
+                .to_string();
             if visible_ids
                 .as_ref()
                 .is_some_and(|ids| !ids.contains(&session_id))
@@ -9875,7 +9880,7 @@ impl RpcDispatcher {
             method,
             target_agent: None,
             principal: principal.clone(),
-            stream: zeroclaw_api::session_events::SessionId::parse(key.to_owned())
+            stream: zeroclaw_api::session_events::SessionStreamId::from_key(key.to_owned())
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?,
         });
         let initial = zeroclaw_api::session_events::capture::ContextSnapshot {
@@ -9982,7 +9987,7 @@ impl RpcDispatcher {
             serde_json::from_value(value.clone())
                 .map_err(|_| rpc_err(INVALID_PARAMS, "invalid after cursor"))?
         } else {
-            EventCursor::beginning(native.stream.clone())
+            EventCursor::beginning(native.stream)
         };
         let events = usize::try_from(
             params
@@ -10015,10 +10020,10 @@ impl RpcDispatcher {
                 })?;
             return to_result(page);
         }
-        if after.session_id != native.stream {
+        if after.stream_id != native.stream {
             return Err(rpc_err(INVALID_PARAMS, "foreign subscription cursor"));
         }
-        let mut subscription = native.query.subscribe(after.clone());
+        let mut subscription = native.query.subscribe(after);
         subscription
             .validate_cursor()
             .await
@@ -10048,10 +10053,10 @@ impl RpcDispatcher {
                             .events
                             .last()
                             .map(|event| EventCursor {
-                                session_id: page.session_id.clone(),
+                                stream_id: page.stream_id,
                                 sequence: event.sequence,
                             })
-                            .unwrap_or(page.after.clone());
+                            .unwrap_or(page.after);
                         (
                             serde_json::json!({"subscription_id":wire_id,"page":page}),
                             Some(cursor),
@@ -10369,12 +10374,12 @@ impl RpcDispatcher {
         {
             let history = native
                 .query
-                .project_history(native.stream.clone())
+                .project_history(native.stream)
                 .await
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             let summary = native
                 .query
-                .summary(native.stream.clone())
+                .summary(native.stream)
                 .await
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             use zeroclaw_api::session_events::projection::TurnStatus;
@@ -28109,12 +28114,7 @@ mod tests {
                 .expect("reader");
             let page = query
                 .query
-                .read_page(
-                    query.stream.clone(),
-                    EventCursor::beginning(query.stream),
-                    None,
-                    64,
-                )
+                .read_page(query.stream, EventCursor::beginning(query.stream), None, 64)
                 .await
                 .expect("events");
             assert_eq!(page.events.iter().filter(|event| matches!(&event.body.data,
@@ -30583,7 +30583,7 @@ mod tests {
                 .principal
                 .id
                 .clone(),
-            stream: zeroclaw_api::session_events::SessionId::new(),
+            stream: zeroclaw_api::session_events::SessionStreamId::new(),
         };
         authority
             .tool_authority_evidence(&authority.stream, "calculator")
@@ -30639,7 +30639,7 @@ mod tests {
             let source =
                 zeroclaw_session_host::NativeSessionHub::new(dispatcher.ctx.config.clone());
             let family = "rpc_authority-revisions";
-            let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                 .expect("canonical session id");
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
@@ -30657,7 +30657,7 @@ mod tests {
                 method: Method::SessionPrompt,
                 target_agent: None,
                 principal: principal.clone(),
-                stream: stream.clone(),
+                stream,
             });
             let port = source
                 .open(
@@ -30764,7 +30764,7 @@ mod tests {
             )
             .expect("canonical store");
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
             let observations: Vec<_> = page
                 .events
@@ -30955,8 +30955,8 @@ mod tests {
                 let page = query
                     .query
                     .read_page(
-                        query.stream.clone(),
-                        EventCursor::beginning(query.stream.clone()),
+                        query.stream,
+                        EventCursor::beginning(query.stream),
                         None,
                         256,
                     )
@@ -31048,11 +31048,13 @@ mod tests {
                 assert!(compacted.get("error").is_none(), "{compacted}");
                 let compact_events = store
                     .read_page(
-                        &zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                        &zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                             .expect("canonical session id"),
                         &EventCursor::beginning(
-                            zeroclaw_api::session_events::SessionId::parse(family.to_owned())
-                                .expect("canonical session id"),
+                            zeroclaw_api::session_events::SessionStreamId::from_key(
+                                family.to_owned(),
+                            )
+                            .expect("canonical session id"),
                         ),
                         None,
                         256,
@@ -31132,7 +31134,7 @@ mod tests {
                 let retained = store
                     .read_page(
                         &descriptor.stream,
-                        &EventCursor::beginning(descriptor.stream.clone()),
+                        &EventCursor::beginning(descriptor.stream),
                         None,
                         256,
                     )
@@ -31250,7 +31252,7 @@ mod tests {
                 actor: EventActor::Principal {
                     principal_id: principal.0.clone(),
                 },
-                stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                     .expect("canonical session id"),
                 origin: zeroclaw_api::ingress::TurnOrigin::Interactive,
                 parent_alias: None,
@@ -31287,9 +31289,10 @@ mod tests {
                     .len(),
                 1
             );
-            let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                 .expect("canonical session id");
-            let foreign = EventCursor::beginning(zeroclaw_api::session_events::SessionId::new());
+            let foreign =
+                EventCursor::beginning(zeroclaw_api::session_events::SessionStreamId::new());
             dispatcher.process_line(&json!({"jsonrpc":"2.0","id":2,"method":"session/events-subscribe","params":{"session_id":"wire-fixture","after":foreign}}).to_string()).await;
             let response: Value =
                 serde_json::from_str(&rx.recv().await.expect("response")).expect("json");
@@ -40902,7 +40905,7 @@ mod tests {
     #[tokio::test]
     async fn native_provider_alias_rename_and_delete_preserve_persisted_selection() {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
-        use zeroclaw_api::session_events::{EventCursor, SessionId};
+        use zeroclaw_api::session_events::{EventCursor, SessionStreamId};
 
         for backend in ["sqlite", "jsonl"] {
             let tmp = tempfile::TempDir::new().expect("directory");
@@ -40976,15 +40979,10 @@ mod tests {
                 backend,
             )
             .expect("history store");
-            let stream = SessionId::parse(sid.to_owned()).expect("session ID");
+            let stream = SessionStreamId::from_key(sid.to_owned()).expect("session ID");
             let head = store.head(&stream).expect("history head");
             let history = store
-                .read_page(
-                    &stream,
-                    &EventCursor::beginning(stream.clone()),
-                    Some(&head),
-                    256,
-                )
+                .read_page(&stream, &EventCursor::beginning(stream), Some(&head), 256)
                 .expect("original history");
             let before = serde_json::to_value(dispatcher.ctx.config.snapshot()).unwrap();
             for (from, to, message) in [
@@ -41070,12 +41068,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(
                     store
-                        .read_page(
-                            &stream,
-                            &EventCursor::beginning(stream.clone()),
-                            Some(&head),
-                            256
-                        )
+                        .read_page(&stream, &EventCursor::beginning(stream), Some(&head), 256)
                         .expect("retained history")
                         .events
                 )
@@ -41340,14 +41333,14 @@ mod tests {
                     .expect("reader");
                 assert_eq!(
                     query.stream,
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                         .expect("canonical session id")
                 );
                 let page = query
                     .query
                     .read_page(
-                        query.stream.clone(),
-                        EventCursor::beginning(query.stream.clone()),
+                        query.stream,
+                        EventCursor::beginning(query.stream),
                         None,
                         128,
                     )

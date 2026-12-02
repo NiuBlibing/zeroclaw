@@ -211,7 +211,7 @@ enum ConfigSource {
 pub type SessionHistoryAuthorityFactory = Arc<
     dyn Fn(
             &str,
-            zeroclaw_api::session_events::SessionId,
+            zeroclaw_api::session_events::SessionStreamId,
         )
             -> anyhow::Result<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionAuthority>>
         + Send
@@ -1573,13 +1573,13 @@ impl AcpServer {
         let _reclaim = self.restore_gate(session_id);
         let gate = self.session_gate(session_id);
         let _guard = gate.lock().await;
-        let id = zeroclaw_api::session_events::SessionId::parse(session_id).map_err(|error| {
-            RpcError {
+        let id = zeroclaw_api::session_events::SessionStreamId::from_key(session_id).map_err(
+            |error| RpcError {
                 code: INVALID_PARAMS,
                 message: error.to_string(),
                 data: None,
-            }
-        })?;
+            },
+        )?;
         let result = tokio::task::spawn_blocking(move || {
             let catalog = store.catalog()?;
             Ok::<_, anyhow::Error>(catalog.query().summary(&id)?)
@@ -1615,7 +1615,7 @@ impl AcpServer {
                 .owning_agent
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("session owning agent is unavailable"))?;
-            let authority = factory(alias, record.head.session_id.clone())?;
+            let authority = factory(alias, record.head.stream_id)?;
             let port = source
                 .open(
                     session_id.to_owned(),
@@ -2574,7 +2574,7 @@ impl AcpServer {
             let admitted = async {
                 let authority = factory(
                     &agent_alias,
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
                 )?;
                 source
                     .open(
@@ -7754,15 +7754,15 @@ mod tests {
             let result = response(&mut rx, 2).await;
             assert!(result.get("error").is_none(), "{backend}: {result}");
             let family = sid.to_owned();
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.to_owned()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                .expect("stream");
             let native = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 directory.path(),
                 &family,
             )
             .expect("store");
             let page = native
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
             assert_eq!(
                 page.events

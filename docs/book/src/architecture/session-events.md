@@ -489,11 +489,14 @@ writer generation and either `upgrading`, `switching` or `ready` state, with no
 per-session routing records. Before opening execution or history readers, the
 host imports all legacy SQLite/JSONL sessions into the configured native backend.
 Read-only enumeration therefore includes old history before a session is resumed.
-The event envelope's `session_id` is the sole session identity and storage
-coordinate. Cursors, append receipts and the session index use that same ID;
-there is no second session key or stream ID. The immutable `creation_source`
-metadata only records the first entrance protocol. Channel entrances record
-their actual protocol name. Legacy SQLite/JSONL imports record `legacy` when
+The event envelope stores a `stream_id` UUID and orders events independently per
+stream. The root `SessionStarted` body stores the logical `session_id`; a
+derived stream resolves that same logical ID through its immutable parent
+causation. `EventCursor { stream_id, sequence }`, append receipts and the
+session index use the physical stream coordinate, while the session index also
+stores the logical ID for discovery and authorization grouping. The immutable
+`creation_source` metadata only records the first entrance protocol. Channel
+entrances record their actual protocol name. Legacy SQLite/JSONL imports record `legacy` when
 the original entrance is unknown; ACP and CLI imports retain their known
 protocol. During master-format transcript import only, the upgrader removes
 one `gw_` or `rpc_` storage wrapper and records `gateway` or `rpc` as the
@@ -764,17 +767,21 @@ Append request commitments identify retries, and migration commitments identify
 the transferred snapshot; neither forms a content-integrity chain.
 
 Session relationships use the same canonical identity model. A child agent gets a
-new `session_id` and starts with `DerivedSessionStarted`, causally linked to the
-parent child request. A same-session fork keeps the `session_id` and creates a
-new `branch_id` with a frozen parent cursor. A copied session gets a new
-`session_id` and stores a `copy_on_write_seed` pointing to the source session
+new `stream_id` while retaining the parent's logical `session_id`; it starts with
+`DerivedSessionStarted`, causally linked to the parent child request. A
+same-session fork keeps both identities and creates a new `branch_id` with a
+frozen parent cursor. A copied session gets a new logical `session_id` and root
+`stream_id`, and stores a `copy_on_write_seed` pointing to the source stream
 and immutable sequence; history is resolved from that prefix until the copy
-writes its own events. A temporary session also gets a new `session_id`, reuses a
-frozen context through the same copy-on-write seed, and is marked
+writes its own events. A temporary session also gets a new logical `session_id`
+and stream, reuses a frozen context through the same copy-on-write seed, and is
+marked
 `session_kind=temporary`. It is hidden from the session list. Closing it removes
 its event stream and payloads that are no longer shared; startup cleanup removes
 temporary sessions left by a dead process. Durable sessions cannot use a
-temporary session as their source. Copies and child-agent sessions have ordinary
-session-list rows; forks are branches within one session, selected by `branch_id`.
+temporary session as their source. The stream index retains root and child rows
+grouped by logical `session_id`;
+the ordinary session list returns roots, including copies, without duplicate
+child entries. Forks are branches within one stream, selected by `branch_id`.
 Existing branches can be enumerated and resumed after restart using
 `branches` and `resume_branch`, with current authorization checked on use.

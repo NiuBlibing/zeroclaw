@@ -3636,8 +3636,8 @@ data: {\"type\":\"message_stop\"}\n\n",
             let page = native
                 .query
                 .read_page(
-                    native.stream.clone(),
-                    EventCursor::beginning(native.stream.clone()),
+                    native.stream,
+                    EventCursor::beginning(native.stream),
                     None,
                     256,
                 )
@@ -3670,7 +3670,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             let PayloadRead::Present(record) = native
                 .query
                 .read_payload(
-                    native.stream.clone(),
+                    native.stream,
                     PayloadSelector {
                         event_sequence: terminal[0].sequence,
                         reference_path: vec![0],
@@ -4692,8 +4692,8 @@ data: {\"type\":\"message_stop\"}\n\n",
                 let page = native
                     .query
                     .read_page(
-                        native.stream.clone(),
-                        EventCursor::beginning(native.stream.clone()),
+                        native.stream,
+                        EventCursor::beginning(native.stream),
                         None,
                         256,
                     )
@@ -4717,7 +4717,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                         let PayloadRead::Present(record) = native
                             .query
                             .read_payload(
-                                native.stream.clone(),
+                                native.stream,
                                 PayloadSelector {
                                     event_sequence: terminals[0].sequence,
                                     reference_path: vec![0],
@@ -4788,10 +4788,8 @@ data: {\"type\":\"message_stop\"}\n\n",
                     let page = native
                         .query
                         .read_page(
-                            native.stream.clone(),
-                            zeroclaw_api::session_events::EventCursor::beginning(
-                                native.stream.clone(),
-                            ),
+                            native.stream,
+                            zeroclaw_api::session_events::EventCursor::beginning(native.stream),
                             None,
                             256,
                         )
@@ -4859,7 +4857,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("family");
             let messages = native
                 .query
-                .messages(native.stream.clone())
+                .messages(native.stream)
                 .await
                 .expect("messages");
             assert_eq!(messages.len(), 2);
@@ -4867,15 +4865,15 @@ data: {\"type\":\"message_stop\"}\n\n",
             assert_eq!(messages[1].text, PARKED_TURN_RESPONSE);
             let history = native
                 .query
-                .project_history(native.stream.clone())
+                .project_history(native.stream)
                 .await
                 .expect("history");
             assert_eq!(history.turns.len(), 1);
             let page = native
                 .query
                 .read_page(
-                    native.stream.clone(),
-                    zeroclaw_api::session_events::EventCursor::beginning(native.stream.clone()),
+                    native.stream,
+                    zeroclaw_api::session_events::EventCursor::beginning(native.stream),
                     None,
                     256,
                 )

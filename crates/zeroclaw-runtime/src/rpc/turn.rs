@@ -842,7 +842,7 @@ mod tests {
             scope_provider_capture, scope_session_execution,
         };
         use zeroclaw_api::session_events::{
-            AppendReceipt, EventCursor, EventData, EventId, PayloadRecord, SessionId,
+            AppendReceipt, EventCursor, EventData, EventId, PayloadRecord, SessionStreamId,
         };
 
         struct EchoProvider(Arc<StdMutex<Vec<String>>>);
@@ -914,9 +914,9 @@ mod tests {
                 _data: EventData,
                 _payloads: Vec<PayloadRecord>,
             ) -> anyhow::Result<AppendReceipt> {
-                let cursor = EventCursor::beginning(SessionId::new());
+                let cursor = EventCursor::beginning(SessionStreamId::new());
                 Ok(AppendReceipt {
-                    first: cursor.clone(),
+                    first: cursor,
                     last: cursor,
                     event_ids: vec![EventId::new()],
                 })
@@ -1116,7 +1116,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                Ok(self.first.clone())
+                Ok(self.first)
             } else {
                 Ok(self.second.clone())
             }
