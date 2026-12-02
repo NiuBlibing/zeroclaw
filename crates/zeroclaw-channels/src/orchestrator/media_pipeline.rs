@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::borrow::Cow;
 use zeroclaw_config::schema::MediaPipelineConfig;
 
-use super::super::transcription::TranscriptionManager;
+use zeroclaw_providers::transcription::TranscriptionManager;
 
 // Shared transport and provider attachment types.
 pub use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment, MediaKind};
@@ -151,11 +151,12 @@ fn image_payload_for_vision(attachment: &MediaAttachment) -> Option<(String, Cow
                             "error": format!("{}", err),
                             "error_key": "media_pipeline_webp_to_png_failed",
                         })),
-                    "Media pipeline: dropping WebP image that failed to decode"
+                    "Media pipeline: dropping WebP image that failed to decode or exceeds the decode cap"
                 );
-                // The decoder has already proven these bytes are not a usable
-                // image. Forwarding them anyway earns a provider-side 400 that
-                // fails the entire turn, including the accompanying text.
+                // Either the decoder has proven these bytes are not a usable
+                // image, or the per-image cap refused them before decoding.
+                // Forwarding them anyway earns a provider-side 400 that fails
+                // the entire turn, including the accompanying text.
                 return None;
             }
         }
@@ -175,6 +176,13 @@ fn is_webp_attachment(attachment: &MediaAttachment, mime: &str) -> bool {
 
 #[cfg(feature = "image-normalization")]
 fn webp_to_png(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    // Refuse from the header before `image` reserves the canvas: this runs at
+    // ingestion, ahead of the bounds `prepare_messages_for_provider` applies.
+    zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(
+        "inbound WebP attachment",
+        "image/webp",
+        data,
+    )?;
     let image = image::load_from_memory_with_format(data, image::ImageFormat::WebP)?;
     let mut cursor = std::io::Cursor::new(Vec::new());
     image.write_to(&mut cursor, image::ImageFormat::Png)?;

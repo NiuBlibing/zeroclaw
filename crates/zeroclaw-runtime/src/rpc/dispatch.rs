@@ -2103,7 +2103,8 @@ impl RpcDispatcher {
         let Some(grants) = self.stamped_grants() else {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
-        self.selector_session_agent_with_grants(method, grants, alias)
+        let config = self.ctx.config.read();
+        self.selector_session_agent_with_grants(method, grants, &config, alias)
     }
 
     /// The grants stamped on this connection by the last pass through the
@@ -2120,6 +2121,7 @@ impl RpcDispatcher {
         &self,
         method: Method,
         grants: &zeroclaw_api::grants::ResolvedGrants,
+        config: &Config,
         alias: &str,
     ) -> Result<(), JsonRpcError> {
         if !grants.may_use_agent(alias) {
@@ -2135,6 +2137,23 @@ impl RpcDispatcher {
                 },
             );
             return Err(denied);
+        }
+        self.require_agent_takes_turns(config, alias)
+    }
+
+    /// Live-config check that a named agent can take a turn: enabled, with a
+    /// model provider and a risk profile. A runtime profile is optional.
+    /// Unknown aliases are left to existing not-found paths so a grant for a
+    /// name that is not configured stays a grant question, not a dispatch one.
+    fn require_agent_takes_turns(&self, config: &Config, alias: &str) -> Result<(), JsonRpcError> {
+        if config
+            .agent(alias)
+            .is_some_and(|agent| !agent.is_dispatchable())
+        {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                format!("Agent `{alias}` is not enabled for dispatch"),
+            ));
         }
         Ok(())
     }
@@ -2497,12 +2516,12 @@ impl RpcDispatcher {
         // removes that precondition: sessions are now stamped with their owner
         // on both the live and durable records, and resume, prompt,
         // rehydration and approval binding are all predicated on owner match
-        // (see `resolve_session_record` / `authorize_session_owner` /
+        // (see `resolve_session_record_for_mode` / `authorize_session_owner` /
         // `resume_existing`'s `expected_owner`). A constrained principal can no
         // longer reach another's session by ID, so the outright refusal is
         // lifted and the selector is composed into that principal's own,
         // owner-isolated session.
-        self.selector_session_agent_with_grants(method, grants, alias)?;
+        self.selector_session_agent_with_grants(method, grants, config, alias)?;
         self.confine_session_workspace_with_grants(method, grants, config, alias, workspace)
     }
 
@@ -4539,7 +4558,7 @@ impl RpcDispatcher {
         let ledger = CertLedger::open_at(&data_dir, Some(audit), crl_path)
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("cert ledger: {e}")))?;
 
-        // Gate on ledger status (A5): revoked cannot self-renew; an unknown cert
+        // Gate on ledger status: revoked cannot self-renew; an unknown cert
         // must re-enroll rather than renew.
         match ledger
             .status_of(fingerprint)
@@ -5246,9 +5265,11 @@ impl RpcDispatcher {
                     .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?;
                 let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
                 if let Some(grants) = grants.as_ref() {
+                    let config = self.ctx.config.read();
                     self.selector_session_agent_with_grants(
                         Method::SessionNew,
                         grants,
+                        &config,
                         &req.agent_alias,
                     )?;
                 }
@@ -5340,7 +5361,13 @@ impl RpcDispatcher {
             // recorded), and every create-or-resume branch is owner-predicated,
             // so neither branch can hand a constrained principal a session that
             // another principal could reach by ID.
-            self.selector_session_agent_with_grants(Method::SessionNew, grants, &req.agent_alias)?;
+            let config = self.ctx.config.read();
+            self.selector_session_agent_with_grants(
+                Method::SessionNew,
+                grants,
+                &config,
+                &req.agent_alias,
+            )?;
         }
         // Ownership from here on is judged by these grants as well: the stamp
         // predates the wait, and a caller that lost the administrator bypass
@@ -5606,7 +5633,12 @@ impl RpcDispatcher {
         // freshly resolved set.
         let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
         if let Some(grants) = grants.as_ref() {
-            self.selector_session_agent_with_grants(Method::SessionNew, grants, &req.agent_alias)?;
+            self.selector_session_agent_with_grants(
+                Method::SessionNew,
+                grants,
+                &config,
+                &req.agent_alias,
+            )?;
         }
         // The same edit can remove the administrator bypass, so ownership is
         // judged by these grants again: a restore keeps the durable owner and a
@@ -6660,21 +6692,25 @@ impl RpcDispatcher {
     }
 
     /// Rebuild a reaped ACP session from a restorable durable row so a fresh
-    /// prompt recovers to a working session instead of hanging. Returns the live
-    /// agent on success, `Ok(None)` for missing, killed, or unreadable durable
-    /// state, and `Err` when the current principal cannot resume the persisted
+    /// prompt or `session/configure` recovers to a working session instead of
+    /// reporting the live incarnation missing. Returns the live agent on
+    /// success, `Ok(None)` for missing, killed, or unreadable durable state,
+    /// and `Err` when the current principal cannot resume the persisted
     /// agent/workspace binding.
     ///
     /// Rehydrate a durable ACP session while the caller holds `session_queue`
     /// for `sid`, covering the owner check through insertion. The owner is
-    /// judged by the scope `grants` give, which the prompt path resolves after
+    /// judged by the scope `grants` give, which the caller resolves after
     /// admission, so a caller that lost the administrator bypass while it
     /// waited cannot recover or revive another principal's session.
+    /// `method` is the RPC that owns this recovery; leases and binding checks
+    /// are judged against it, not hard-wired to `session/prompt`.
     async fn rehydrate_reaped_session_under_guard(
         &self,
         sid: &str,
         cancel_generation: Option<u64>,
         grants: Option<&zeroclaw_api::grants::ResolvedGrants>,
+        method: Method,
     ) -> Result<Option<Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>>, JsonRpcError> {
         // The caller owns admission across durable loading, publication and
         // history/plan restoration. Do not reacquire the single permit here.
@@ -6769,7 +6805,7 @@ impl RpcDispatcher {
         let workspace_dir = {
             let config = self.ctx.config.read();
             self.authorize_session_binding(
-                Method::SessionPrompt,
+                method,
                 current_grants.as_ref(),
                 &config,
                 &data.agent_alias,
@@ -7054,7 +7090,7 @@ impl RpcDispatcher {
                         sid.to_string(),
                         session,
                         generation,
-                        |candidate| self.live_effect_lease(Method::SessionPrompt, candidate),
+                        |candidate| self.live_effect_lease(method, candidate),
                         |message| rpc_err(SESSION_BUSY, message),
                     )
                     .await
@@ -7067,7 +7103,7 @@ impl RpcDispatcher {
                         session,
                         None,
                         None,
-                        |candidate| self.live_effect_lease(Method::SessionPrompt, candidate),
+                        |candidate| self.live_effect_lease(method, candidate),
                         |message| rpc_err(SESSION_BUSY, message),
                     )
                     .await
@@ -7115,13 +7151,8 @@ impl RpcDispatcher {
             });
         }
         self.forward_seed_event(sid, seed_event).await;
-        self.replay_session_plan(
-            sid,
-            Method::SessionPrompt,
-            &published_agent,
-            published_generation,
-        )
-        .await?;
+        self.replay_session_plan(sid, method, &published_agent, published_generation)
+            .await?;
         self.ctx.sessions.touch(sid).await;
 
         ::zeroclaw_log::record!(
@@ -7149,7 +7180,7 @@ impl RpcDispatcher {
         let Ok(_admission) = self.ctx.sessions.session_queue.acquire(sid).await else {
             return Ok(None);
         };
-        self.rehydrate_reaped_session_under_guard(sid, None, grants)
+        self.rehydrate_reaped_session_under_guard(sid, None, grants, Method::SessionPrompt)
             .await
     }
 
@@ -7402,6 +7433,7 @@ impl RpcDispatcher {
                         sid,
                         Some(cancel_registration.generation()),
                         grants.as_ref(),
+                        Method::SessionPrompt,
                     )
                     .await
                 {
@@ -8390,12 +8422,61 @@ impl RpcDispatcher {
             .await?;
         validate_session_configure_overrides(&req.overrides)?;
 
+        #[cfg(test)]
+        {
+            let pause = self
+                .ctx
+                .sessions
+                .test_configure_live_lookup_pause
+                .lock()
+                .unwrap()
+                .take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        // A failed ACP turn drops the live incarnation (`RecoveryRequired`) so
+        // the next prompt rebuilds provider-safe history from the durable row.
+        // Zerocode `/model-provider` is `session/configure` and does not prompt,
+        // so without this restore a Code pane whose provider just rate-limited
+        // cannot switch: the row still exists, but configure only looked at
+        // the live map and returned SESSION_NOT_FOUND. Restore before taking
+        // the config writer gate — rehydration try-locks that same gate and
+        // must not park behind this handler.
+        if self.ctx.sessions.get_agent(&req.session_id).await.is_none() {
+            let admission = self
+                .ctx
+                .sessions
+                .session_queue
+                .acquire(&req.session_id)
+                .await
+                .map_err(|error| rpc_err(SESSION_BUSY, format!("Session busy: {error}")))?;
+            let grants = self.recheck_authority_after_admission(Method::SessionConfigure)?;
+            // `None` also means another request restored the session while
+            // this one waited for admission; the wait below covers both.
+            self.rehydrate_reaped_session_under_guard(
+                &req.session_id,
+                None,
+                grants.as_ref(),
+                Method::SessionConfigure,
+            )
+            .await?;
+            drop(admission);
+        }
+
         // Wait for a provisional binding to be confirmed, for the same reason
         // `session/prompt` does: a session rehydrated during a route-affecting
-        // commit is live but unconfirmed, and committing an override against
-        // it would compose with a binding the reconciliation is about to
-        // replace. Precedes the ordering lock because the reconciliation task
-        // holds that same guard.
+        // commit is live but unconfirmed, and its reconciliation rebuilds the
+        // agent's configured provider. Committing an override first would
+        // report the selection as applied and then lose it to that rebuild.
+        //
+        // This must follow the optional restore above and run whichever
+        // request restored the session: this call, one that won admission
+        // first, or one that published between an earlier check and the live
+        // lookup. A wait before the lookup cannot see a binding published
+        // after it. It must also stay before the writer gate below, which the
+        // reconciliation task needs.
         //
         // The returned generation is discarded here, unlike in
         // `session/prompt`: this handler caches no `Agent`, and it already
@@ -9380,7 +9461,7 @@ impl RpcDispatcher {
     }
 
     async fn handle_session_rename(&self, params: &Value) -> RpcResult {
-        const MAX_SESSION_NAME_CHARS: usize = 200;
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
         let req: SessionRenameParams = parse_params(params)?;
         let name = req.title.trim();
         if name.is_empty() {
@@ -14195,7 +14276,8 @@ impl RpcDispatcher {
         };
         for alias in &agents {
             if executes {
-                self.selector_session_agent_with_grants(method, grants, alias)?;
+                let config = self.ctx.config.read();
+                self.selector_session_agent_with_grants(method, grants, &config, alias)?;
             } else {
                 self.selector_agent(method, alias)?;
             }
@@ -14245,8 +14327,9 @@ impl RpcDispatcher {
         };
         self.refuse_constrained_principal_for_sop(method, &grants)?;
         if let Some(agents) = agents {
+            let config = self.ctx.config.read();
             for alias in agents {
-                self.selector_session_agent_with_grants(method, &grants, &alias)?;
+                self.selector_session_agent_with_grants(method, &grants, &config, &alias)?;
             }
         }
         Ok(())
@@ -16247,6 +16330,347 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn remote_resume_rechecks_channels_at_final_agent_install() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut local, sessions) = make_acp_test_dispatcher(make_acp_test_config(&tmp));
+        local.set_tui_id_for_test(Some("same-tui".into()));
+        local
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"channel-refresh"}),
+            )
+            .await
+            .unwrap();
+        let agent = sessions.get_agent("channel-refresh").await.unwrap();
+        let original = agent
+            .lock()
+            .await
+            .channel_handles()
+            .get_channel("rpc")
+            .unwrap();
+        let (mut remote, mut frames) = make_remote_dispatcher(Arc::clone(&local.ctx), "same-tui");
+        let (arrived, release) = sessions.set_test_effect_pause("remote-approval-agent");
+        let request = zeroclaw_spawn::spawn!(async move {
+            remote.process_line(&json!({"jsonrpc":"2.0", "id":98, "method":"session/new", "params":{"agent_alias":"test-agent", "session_id":"channel-refresh"}}).to_string()).await;
+            remote
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .unwrap();
+        agent
+            .lock()
+            .await
+            .channel_handles()
+            .register_channel("git.main", Arc::new(SessionFactoryStubChannel));
+        release.notify_one();
+        let response: Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let _remote = request.await.unwrap();
+        assert_eq!(response["error"]["code"], SESSION_NOT_OWNED);
+        assert!(Arc::ptr_eq(
+            &original,
+            &agent
+                .lock()
+                .await
+                .channel_handles()
+                .get_channel("rpc")
+                .unwrap()
+        ));
+        assert_eq!(
+            sessions
+                .session_owner_tui_id("channel-refresh")
+                .await
+                .flatten()
+                .as_deref(),
+            Some("same-tui")
+        );
+    }
+
+    /// A Code-pane ACP session whose live incarnation was dropped by a failed
+    /// turn, with a second provider profile `openai.provider-b` available to
+    /// `/model-provider`. The durable row still exists in the ACP store.
+    async fn make_reaped_acp_session_for_configure(
+        tmp: &tempfile::TempDir,
+        sid: &str,
+    ) -> (Arc<RpcDispatcher>, Arc<crate::rpc::session::SessionStore>) {
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        let mut config = make_acp_test_config(tmp);
+        {
+            let base = config
+                .providers
+                .models
+                .ensure("openai", "provider-b")
+                .expect("`openai` slot must exist");
+            base.api_key = Some("test-key-b".into());
+            base.model = Some("model-b".into());
+            base.uri = Some("http://127.0.0.1:2".into());
+        }
+        config.agents.insert(
+            "test-agent".to_string(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.test-provider".into(),
+                risk_profile: "test-profile".into(),
+                ..Default::default()
+            },
+        );
+        let (dispatcher, sessions) = make_native_test_dispatcher(config);
+        dispatcher
+            .handle_session_new_for_test(&serde_json::json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "acp",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new should create the ACP session");
+        assert!(
+            sessions.remove(sid).await,
+            "a failed ACP turn drops the live incarnation"
+        );
+        assert!(
+            sessions.get_agent(sid).await.is_none(),
+            "configure must not depend on the dropped live map entry"
+        );
+        (Arc::new(dispatcher), sessions)
+    }
+
+    /// After reconciliation settles, the provider the session dispatches
+    /// through must be the one its override names, and both must be the
+    /// selection `/model-provider` reported as applied.
+    async fn assert_configured_provider_survived_reconciliation(
+        sessions: &crate::rpc::session::SessionStore,
+        sid: &str,
+        configured: serde_json::Value,
+    ) {
+        assert_eq!(
+            configured["overrides"]["model_provider"], "openai.provider-b",
+            "session/configure must report the selected provider"
+        );
+        assert!(
+            sessions
+                .await_pending_generation(sid, std::time::Duration::from_secs(5))
+                .await
+                .is_ok(),
+            "reconciliation must confirm the restored binding"
+        );
+        let override_provider = sessions
+            .get_overrides(sid)
+            .await
+            .and_then(|overrides| overrides.model_provider);
+        let agent = sessions
+            .get_agent(sid)
+            .await
+            .expect("the restored session must stay live");
+        let live_provider = agent
+            .lock()
+            .await
+            .resolved_route_for_test("anything")
+            .provider_name;
+        assert_eq!(
+            override_provider.as_deref(),
+            Some("openai.provider-b"),
+            "the stored override must keep the selection"
+        );
+        assert_eq!(
+            live_provider, "openai.provider-b",
+            "reconciliation must not revert the provider configure reported as selected"
+        );
+    }
+
+    /// A failed Code-pane turn drops the live incarnation so the next prompt
+    /// rehydrates provider-safe history. `/model-provider` is
+    /// `session/configure` and must restore that row instead of answering
+    /// SESSION_NOT_FOUND for a session that still exists in the ACP store.
+    #[tokio::test]
+    async fn session_configure_rehydrates_reaped_acp_session_before_provider_switch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-reaped-acp";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+
+        dispatcher
+            .handle_session_configure_for_test(&serde_json::json!({
+                "session_id": sid,
+                "overrides": { "model_provider": "openai.provider-b" }
+            }))
+            .await
+            .expect("session/configure must rehydrate the reaped ACP session and switch provider");
+
+        let agent = sessions
+            .get_agent(sid)
+            .await
+            .expect("the reaped ACP session must be live again");
+        let agent = agent.lock().await;
+        assert_eq!(
+            agent.resolved_route_for_test("anything").provider_name,
+            "openai.provider-b",
+            "the restored session must serve the provider selected by /model-provider"
+        );
+    }
+
+    /// Another request restores the reaped session while configure waits for
+    /// admission, and publishes it pending because a config write held the
+    /// writer gate. Configure's own restore then finds a live agent and does
+    /// nothing; it must still wait for that binding to be confirmed instead
+    /// of committing its selection against a provider reconciliation is
+    /// about to replace.
+    #[tokio::test]
+    async fn session_configure_waits_for_binding_restored_during_admission_wait() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-restored-during-admission";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+        let pending_waiting = sessions.pending_generation_waiting();
+
+        let admission = sessions.session_queue.acquire(sid).await.unwrap();
+        let configure_dispatcher = Arc::clone(&dispatcher);
+        let configure = zeroclaw_spawn::spawn!(async move {
+            configure_dispatcher
+                .handle_session_configure_for_test(&serde_json::json!({
+                    "session_id": sid,
+                    "overrides": { "model_provider": "openai.provider-b" }
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while sessions.session_queue.queue_depth(sid).await < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("configure must find the session reaped and queue for admission");
+
+        // A route-affecting config write holds the writer gate, so this
+        // restore publishes provisionally and leaves reconciliation queued.
+        let config_writer = dispatcher.ctx.config_authority.lock_config_writer().await;
+        assert!(
+            dispatcher
+                .rehydrate_reaped_session_under_guard(
+                    sid,
+                    None,
+                    dispatcher.stamped_grants(),
+                    Method::SessionPrompt,
+                )
+                .await
+                .expect("an operator's rehydration is never refused")
+                .is_some(),
+            "the competing request restores the session"
+        );
+        assert!(matches!(
+            sessions
+                .await_pending_generation(sid, std::time::Duration::from_millis(10))
+                .await,
+            Err(crate::rpc::session::WaitForProviderUpdateError::Timeout)
+        ));
+        // That probe parked on the marker too and left the test notifier's
+        // permit. Consume it so only configure's own wait can satisfy the
+        // check below.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pending_waiting.notified(),
+        )
+        .await
+        .expect("the pending probe signals its own wait");
+        drop(admission);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pending_waiting.notified(),
+        )
+        .await
+        .expect("configure must wait for the binding another request restored");
+        assert!(
+            !configure.is_finished(),
+            "configure must not commit while the restored binding is pending"
+        );
+
+        drop(config_writer);
+        let configured = tokio::time::timeout(std::time::Duration::from_secs(5), configure)
+            .await
+            .expect("configure must finish after reconciliation")
+            .unwrap()
+            .expect("the provider switch must succeed");
+        assert_configured_provider_survived_reconciliation(&sessions, sid, configured).await;
+    }
+
+    /// Another request restores the reaped session after configure's earlier
+    /// checks found it absent but before configure looks for a live agent.
+    /// Configure then never restores anything itself. If it commits before
+    /// the pending binding is reconciled, reconciliation rebuilds the agent's
+    /// configured provider and the reported switch silently reverts.
+    #[tokio::test]
+    async fn session_configure_waits_for_binding_restored_before_live_lookup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-restored-before-lookup";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+        let pending_waiting = sessions.pending_generation_waiting();
+
+        let lookup_entered = Arc::new(tokio::sync::Notify::new());
+        let lookup_release = Arc::new(tokio::sync::Notify::new());
+        *sessions.test_configure_live_lookup_pause.lock().unwrap() =
+            Some((Arc::clone(&lookup_entered), Arc::clone(&lookup_release)));
+        let configure_dispatcher = Arc::clone(&dispatcher);
+        let mut configure = zeroclaw_spawn::spawn!(async move {
+            configure_dispatcher
+                .handle_session_configure_for_test(&serde_json::json!({
+                    "session_id": sid,
+                    "overrides": { "model_provider": "openai.provider-b" }
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), lookup_entered.notified())
+            .await
+            .expect("configure reaches its live-agent lookup");
+
+        // Restore under a held writer gate so the session publishes pending,
+        // then park the restorer after publication and before it spawns
+        // reconciliation. Releasing the gate leaves configure free to take it
+        // first if it skips the pending-binding wait.
+        let published = Arc::new(tokio::sync::Notify::new());
+        let publish_release = Arc::new(tokio::sync::Notify::new());
+        *sessions.test_rehydration_published_pause.lock().unwrap() =
+            Some((Arc::clone(&published), Arc::clone(&publish_release)));
+        let config_writer = dispatcher.ctx.config_authority.lock_config_writer().await;
+        let restore_dispatcher = Arc::clone(&dispatcher);
+        let restore = zeroclaw_spawn::spawn!(async move {
+            restore_dispatcher.rehydrate_reaped_session(sid, None).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), published.notified())
+            .await
+            .expect("the competing restore publishes the session");
+        drop(config_writer);
+        lookup_release.notify_one();
+
+        // A correct configure parks on the pending binding. A configure that
+        // skips that wait commits now, before reconciliation even starts.
+        let finished_early = tokio::select! {
+            () = pending_waiting.notified() => None,
+            result = &mut configure => Some(result),
+        };
+        publish_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), restore)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("an operator's rehydration is never refused")
+                .is_some()
+        );
+        let configured = match finished_early {
+            Some(result) => result,
+            None => tokio::time::timeout(std::time::Duration::from_secs(5), configure)
+                .await
+                .expect("configure must finish after reconciliation"),
+        }
+        .unwrap()
+        .expect("the provider switch must succeed");
+        assert_configured_provider_survived_reconciliation(&sessions, sid, configured).await;
+    }
+
     /// The personality filename allowlist constrains the name, not its target.
     /// Both sides must therefore refuse an allowlisted name planted as a link
     /// out of the entitled agent's workspace, rather than following it.
@@ -17367,6 +17791,7 @@ mod tests {
                 alias.into(),
                 AliasedAgentConfig {
                     enabled: true,
+                    model_provider: "dummy".into(),
                     risk_profile: "cron-profile".into(),
                     ..AliasedAgentConfig::default()
                 },
@@ -20068,7 +20493,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::sop::DecisionModel for PausedSopDecision {
+    impl zeroclaw_api::decision::DecisionModel for PausedSopDecision {
         fn id(&self) -> &str {
             "paused"
         }
@@ -20076,8 +20501,8 @@ mod tests {
         async fn ask(
             &self,
             _state: Value,
-            _questions: std::collections::BTreeMap<String, crate::sop::decision::Question>,
-        ) -> anyhow::Result<crate::sop::decision::Answers> {
+            _questions: std::collections::BTreeMap<String, zeroclaw_api::decision::Question>,
+        ) -> anyhow::Result<zeroclaw_api::decision::Answers> {
             self.entered.notify_one();
             self.release.notified().await;
             // RunStrict admits this synthetic outage, so only authorization
@@ -20119,7 +20544,7 @@ mod tests {
                     .with_store(Arc::clone(&store))
                     .with_decision_models(std::collections::HashMap::from([(
                         "paused".into(),
-                        model.clone() as Arc<dyn crate::sop::DecisionModel>,
+                        model.clone() as Arc<dyn zeroclaw_api::decision::DecisionModel>,
                     )]));
                 replacement.set_sops_for_test(vec![sop.clone()]);
                 *engine.lock().unwrap() = replacement;
@@ -24939,7 +25364,7 @@ mod tests {
 
     // cost/org: null only for a genuinely-absent snapshot; any other read failure
     // (unreadable file, a directory at the path, bad JSON) surfaces as an error so a
-    // broken deployment is not mistaken for a vanilla one. (Audacity88/JordanTheJet,)
+    // broken deployment is not mistaken for a vanilla one.
     #[test]
     fn cost_org_absent_returns_null() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -26320,7 +26745,7 @@ mod tests {
             "an active cert should renew"
         );
 
-        // Revoked-but-unexpired cert is refused (A5).
+        // Revoked-but-unexpired cert is refused.
         let revoked_disp = RpcDispatcher::new(ctx.clone(), tx.clone(), "wss:test".into())
             .with_peer_cert_fingerprint(Some(revoked.fingerprint.clone()));
         assert!(
@@ -29362,6 +29787,23 @@ mod tests {
         assert!(agent.get("runtime_profile").is_none());
     }
 
+    fn make_supervised_generation_dispatcher(
+        config: zeroclaw_config::schema::Config,
+    ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
+        let (mut dispatcher, _) = make_native_test_dispatcher(config);
+        let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = clears.clone();
+        let ctx = Arc::get_mut(&mut dispatcher.ctx).expect("unshared fixture context");
+        ctx.channel_generation_control = Some(Arc::new(
+            crate::daemon::ChannelGenerationControl::new(Some(Arc::new(move || {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))),
+        ));
+        let (reload, _) = tokio::sync::watch::channel(false);
+        ctx.reload_tx = Some(reload);
+        (dispatcher, clears)
+    }
+
     fn make_native_test_dispatcher(
         config: zeroclaw_config::schema::Config,
     ) -> (RpcDispatcher, Arc<crate::rpc::session::SessionStore>) {
@@ -31629,306 +32071,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_session_lists_only_return_the_callers_live_sessions() {
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let chat_backend =
-            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap());
-        let acp_store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap());
-        let ctx = RpcContext::for_persistence_tests(
-            config,
-            sessions,
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
-            Some(acp_store),
-        );
-        let (mut owner, mut owner_rx) = make_remote_dispatcher(Arc::clone(&ctx), "tui-owner");
-        let (foreign, _foreign_rx) = make_remote_dispatcher(ctx, "tui-foreign");
-
-        let owner_chat = owner
-            .handle_session_new_for_test(&json!({"agent_alias": "test-agent"}))
-            .await
-            .expect("owner chat session creation must succeed")["session_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let owner_acp = owner
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "exclude_memory": true,
-            }))
-            .await
-            .expect("owner ACP session creation must succeed")["session_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        foreign
-            .handle_session_new_for_test(&json!({"agent_alias": "test-agent"}))
-            .await
-            .expect("foreign chat session creation must succeed");
-        foreign
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "exclude_memory": true,
-            }))
-            .await
-            .expect("foreign ACP session creation must succeed");
-
-        let chat = owner.handle_session_list(&json!({})).await.unwrap();
-        let chat_ids: Vec<&str> = chat["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["session_id"].as_str())
-            .collect();
-        assert_eq!(chat_ids, [owner_chat.as_str()]);
-
-        let acp = owner.handle_session_list_acp(&json!({})).await.unwrap();
-        let acp_ids: Vec<&str> = acp["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["session_id"].as_str())
-            .collect();
-        assert_eq!(acp_ids, [owner_acp.as_str()]);
-
-        assert!(owner.ctx.sessions.remove(&owner_chat).await);
-        assert!(owner.ctx.sessions.remove(&owner_acp).await);
-
-        let reaped_chat = owner.handle_session_list(&json!({})).await.unwrap();
-        assert!(reaped_chat["sessions"].as_array().unwrap().is_empty());
-        let reaped_acp = owner.handle_session_list_acp(&json!({})).await.unwrap();
-        assert!(reaped_acp["sessions"].as_array().unwrap().is_empty());
-
-        let resume_err = owner
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": &owner_chat,
-            }))
-            .await
-            .expect_err(
-                "remote clients must not reclaim a reaped session without durable owner data",
-            );
-        assert_eq!(resume_err.code, SESSION_NOT_OWNED);
-        owner
-            .process_line_for_test(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": "reaped-remote-prompt",
-                    "method": "session/prompt",
-                    "params": {
-                        "session_id": &owner_acp,
-                        "prompt": "must remain inaccessible",
-                    },
-                })
-                .to_string(),
-            )
-            .await;
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), owner_rx.recv())
-            .await
-            .expect("remote prompt must receive an ownership response")
-            .expect("remote response channel must stay open");
-        let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["id"], "reaped-remote-prompt");
-        assert_eq!(response["error"]["code"], SESSION_NOT_OWNED);
-        assert!(owner.ctx.sessions.get_agent(&owner_acp).await.is_none());
-
-        let (local_tx, _local_rx) = tokio::sync::mpsc::channel(64);
-        let local = RpcDispatcher::new(
-            Arc::clone(&owner.ctx),
-            local_tx,
-            "unix:trusted-local".to_string(),
-        );
-        let local_chat = local.handle_session_list(&json!({})).await.unwrap();
-        assert!(
-            local_chat["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["session_id"] == owner_chat)
-        );
-        let local_acp = local.handle_session_list_acp(&json!({})).await.unwrap();
-        assert!(
-            local_acp["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["session_id"] == owner_acp)
-        );
-    }
-
-    #[tokio::test]
-    async fn session_state_uses_runtime_actor_for_chat_and_acp_turns() {
-        for (session_id, chat_mode) in [
-            ("live-chat-state", crate::rpc::types::ChatMode::Chat),
-            ("live-acp-state", crate::rpc::types::ChatMode::Acp),
-        ] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let (dispatcher, sessions, _chat_backend, _acp_store) =
-                make_persistence_test_dispatcher(config, tmp.path());
-            let agent = crate::agent::agent::Agent::builder()
-                .model_provider(Box::new(DummyModelProvider))
-                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                    vec![],
-                ))
-                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-                .observer(Arc::new(crate::observability::noop::NoopObserver))
-                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-                .workspace_dir(tmp.path().to_path_buf())
-                .build()
-                .unwrap();
-            sessions
-                .insert(
-                    session_id.to_string(),
-                    crate::rpc::session::RpcSession::new(
-                        agent,
-                        "test-agent",
-                        tmp.path().to_str().unwrap(),
-                        chat_mode.clone(),
-                    ),
-                )
-                .await
-                .unwrap();
-            sessions
-                .set_plan(
-                    session_id,
-                    vec![zeroclaw_api::plan::PlanEntry {
-                        content: "Recover canonical plan".to_string(),
-                        status: zeroclaw_api::plan::PlanStatus::InProgress,
-                        priority: zeroclaw_api::plan::PlanPriority::High,
-                        active_form: Some("Recovering canonical plan".to_string()),
-                    }],
-                )
-                .await;
-
-            let read_state = || async {
-                dispatcher
-                    .handle_session_state(&json!({"session_id": session_id}))
-                    .await
-                    .unwrap()
-            };
-            let idle = read_state().await;
-            assert_eq!(idle["state"], "idle");
-            assert_eq!(idle["plan"][0]["content"], "Recover canonical plan");
-            assert_eq!(idle["plan"][0]["status"], "in_progress");
-
-            let queue_guard = sessions
-                .session_queue
-                .acquire(session_id)
-                .await
-                .expect("test should acquire the production session actor queue");
-            assert_eq!(
-                read_state().await["state"],
-                "running",
-                "queued/running {chat_mode:?} work must be visible without persisted metadata"
-            );
-            drop(queue_guard);
-
-            let token = tokio_util::sync::CancellationToken::new();
-            let generation = sessions.register_cancel_token(session_id, token);
-            let running = read_state().await;
-            assert_eq!(running["state"], "running");
-            assert_eq!(running["turn_id"], generation.to_string());
-            sessions.remove_cancel_token(session_id, generation);
-            assert_eq!(read_state().await["state"], "idle");
-        }
-    }
-
-    #[tokio::test]
-    async fn session_mode_replacement_construction_failure_preserves_both_modes() {
-        for (original_mode, target_mode) in [("chat", "acp"), ("acp", "chat")] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let (dispatcher, sessions, chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, tmp.path());
-            let sid = "failed-mode-replacement";
-            let original_params = json!({
-                "agent_alias": "test-agent", "chat_mode": original_mode,
-                "session_id": sid, "keep_siblings": true,
-            });
-            dispatcher
-                .handle_session_new(&original_params)
-                .await
-                .unwrap();
-            let original = sessions.get_agent(sid).await.unwrap();
-            let generation = sessions.get_generation(sid).await.unwrap();
-            let history = vec![ChatMessage::assistant("retained live history")];
-            sessions.seed_history(sid, &history).await;
-            let original_history = original.lock().await.history().to_vec();
-            chat_backend
-                .append(
-                    &format!("rpc_{sid}"),
-                    &ChatMessage::assistant("durable Chat history"),
-                )
-                .unwrap();
-            if original_mode == "chat" {
-                acp_store
-                    .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-                    .unwrap();
-            }
-            acp_store
-                .append_turn(
-                    sid,
-                    &[zeroclaw_api::model_provider::ConversationMessage::Chat(
-                        ChatMessage::assistant("durable ACP history"),
-                    )],
-                )
-                .unwrap();
-            let chat_before = chat_backend.load(&format!("rpc_{sid}"));
-            let acp_before = acp_store.load_session(sid).unwrap();
-
-            publish_test_config(&dispatcher.ctx, |config| {
-                config.agents.get_mut("test-agent").unwrap().model_provider =
-                    "openai.missing-profile".into();
-            });
-            let failure = dispatcher
-                .handle_session_new(&json!({
-                    "agent_alias": "test-agent", "chat_mode": target_mode,
-                    "session_id": sid,
-                }))
-                .await
-                .unwrap_err();
-            assert!(failure.message.contains("Failed to create agent"));
-            assert!(Arc::ptr_eq(
-                &original,
-                &sessions.get_agent(sid).await.unwrap()
-            ));
-            assert_eq!(sessions.get_generation(sid).await, Some(generation));
-            assert_eq!(
-                serde_json::to_value(original.lock().await.history()).unwrap(),
-                serde_json::to_value(&original_history).unwrap()
-            );
-            assert_eq!(
-                serde_json::to_value(chat_backend.load(&format!("rpc_{sid}"))).unwrap(),
-                serde_json::to_value(chat_before).unwrap()
-            );
-            assert_eq!(
-                serde_json::to_value(
-                    acp_store
-                        .load_session(sid)
-                        .unwrap()
-                        .map(|data| data.messages)
-                )
-                .unwrap(),
-                serde_json::to_value(acp_before.map(|data| data.messages)).unwrap()
-            );
-            dispatcher
-                .handle_session_new(&original_params)
-                .await
-                .unwrap();
-            assert_eq!(sessions.get_generation(sid).await, Some(generation));
-        }
-    }
-
-    #[tokio::test]
     async fn session_mode_replacement_store_failure_preserves_usable_original() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -32033,11 +32175,17 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "shared".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "shared".into(),
                     content: "duplicate result".into(),
                     tool_name: "shell".into(),
@@ -32060,983 +32208,31 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "solo".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "shared".into(),
                     content: "second fold".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
                 },
             ]),
         ]
-    }
-
-    #[tokio::test]
-    async fn acp_turn_complete_and_list_acp_report_the_same_projected_count() {
-        use zeroclaw_api::model_provider::projected_entry_count;
-        use zeroclaw_infra::acp_session_store::AcpSessionStore;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 10, 60,
-        ));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let acp_store = Arc::new(AcpSessionStore::new(tmp.path()).unwrap());
-        let ctx = RpcContext::for_persistence_tests(
-            config,
-            Arc::clone(&sessions),
-            None,
-            Some(Arc::clone(&acp_store)),
-        );
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
-        let sid = "boundary-count";
-        let ws = tmp.path().to_str().unwrap();
-
-        // Seed the store with the representative parity shape (the shared
-        // fixture above).
-        acp_store
-            .create_session(sid, "test-agent", ws, None)
-            .unwrap();
-        let history = parity_fixture();
-        acp_store.append_turn(sid, &history).unwrap();
-        let seeded = projected_entry_count(&history);
-        assert_eq!(seeded, 7);
-        assert_eq!(
-            acp_store.projected_message_count(sid).unwrap(),
-            Some(seeded)
-        );
-
-        // A live ACP-mode session served by the dummy provider. Hydrate the
-        // live agent with the seeded transcript the way a real session/new
-        // restore does: turn completion replaces the durable transcript with
-        // the agent's own post-turn history, so an unhydrated agent would
-        // clobber the seeded rows instead of extending them.
-        let mut agent = crate::agent::agent::Agent::builder()
-            .model_provider(Box::new(DummyModelProvider))
-            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                vec![],
-            ))
-            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-            .observer(Arc::new(crate::observability::noop::NoopObserver))
-            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-            .workspace_dir(tmp.path().to_path_buf())
-            .build()
-            .unwrap();
-        agent.seed_conversation_history(history.clone());
-        sessions
-            .insert(
-                sid.into(),
-                crate::rpc::session::RpcSession::new(
-                    agent,
-                    "test-agent",
-                    ws,
-                    crate::rpc::types::ChatMode::Acp,
-                ),
-            )
-            .await
-            .unwrap();
-
-        dispatcher
-            .handle_session_prompt(&json!({
-                "session_id": sid,
-                "prompt": "hello",
-                "client_turn_generation": 7,
-            }))
-            .await
-            .expect("the dummy turn must complete");
-
-        // Drain the outbound channel and keep the terminal notification.
-        let mut turn_count = None;
-        while let Ok(raw) = rx.try_recv() {
-            let v: serde_json::Value =
-                serde_json::from_str(&raw).expect("notification must be JSON");
-            if v["method"] == notification::SESSION_UPDATE
-                && v["params"]["type"] == "turn_complete"
-                && v["params"]["session_id"] == sid
-            {
-                assert_eq!(v["params"]["client_turn_generation"], 7);
-                assert_eq!(v["params"]["outcome"], "completed");
-                turn_count = Some(
-                    v["params"]["message_count"]
-                        .as_u64()
-                        .expect("TurnComplete must carry message_count")
-                        as usize,
-                );
-            }
-        }
-        let turn_count =
-            turn_count.expect("the completed turn must emit a TurnComplete notification");
-
-        // The picker listing must report the same number over serialized JSON.
-        let listed = dispatcher
-            .handle_session_list_acp(&json!({}))
-            .await
-            .unwrap();
-        let entry = listed["sessions"]
-            .as_array()
-            .expect("session/list-acp returns a sessions array")
-            .iter()
-            .find(|e| e["session_id"] == sid)
-            .expect("the seeded session must be listed");
-        assert_eq!(
-            entry["message_count"].as_u64().unwrap() as usize,
-            turn_count
-        );
-
-        // So must the transcript pager's total.
-        let messages = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .unwrap();
-        assert_eq!(messages["total"].as_u64().unwrap() as usize, turn_count);
-
-        // Ground truth: the reloaded history scored by the shared rule and
-        // the runtime projection. Turn completion replaces the durable
-        // transcript with the live agent's history (the system row is never
-        // persisted), which carries the seeded base plus the dummy turn's
-        // prompt and reply, so exactly two entries over the seeded base.
-        let reloaded = acp_store.load_session(sid).unwrap().unwrap().messages;
-        assert_eq!(turn_count, projected_entry_count(&reloaded));
-        assert_eq!(turn_count, conversation_message_entries(&reloaded).len());
-        assert_eq!(turn_count - seeded, 2);
-    }
-
-    #[tokio::test]
-    async fn session_mode_replacement_preserves_fresh_capacity_rejection() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
-            1,
-            Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-                4, 10, 60,
-            )),
-        ));
-        let chat_backend = Arc::new(
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
-        );
-        let acp_store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let ctx = RpcContext::for_persistence_tests(
-            config,
-            Arc::clone(&sessions),
-            Some(chat_backend.clone()),
-            Some(Arc::clone(&acp_store)),
-        );
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
-        dispatcher.set_authenticated_for_test();
-        dispatcher
-            .handle_session_new(&json!({
-                "agent_alias": "test-agent", "session_id": "occupant", "chat_mode": "chat",
-            }))
-            .await
-            .unwrap();
-        let original = sessions.get_agent("occupant").await.unwrap();
-        let generation = sessions.get_generation("occupant").await;
-        for mode in ["chat", "acp"] {
-            let sid = format!("rejected-{mode}");
-            let error = dispatcher
-                .handle_session_new(&json!({
-                    "agent_alias": "test-agent", "session_id": sid, "chat_mode": mode,
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, SESSION_LIMIT_REACHED);
-            assert!(sessions.get_agent(&sid).await.is_none());
-            assert!(acp_store.load_session(&sid).unwrap().is_none());
-            assert!(
-                !chat_backend
-                    .list_sessions_with_metadata()
-                    .iter()
-                    .any(|row| row.key == format!("rpc_{sid}"))
-            );
-            assert!(Arc::ptr_eq(
-                &original,
-                &sessions.get_agent("occupant").await.unwrap()
-            ));
-            assert_eq!(sessions.get_generation("occupant").await, generation);
-            let error = dispatcher
-                .handle_session_prompt(&json!({
-                    "session_id": sid, "prompt": "must not rehydrate",
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, SESSION_NOT_FOUND);
-        }
-    }
-
-    #[tokio::test]
-    async fn session_mode_replacement_does_not_resurrect_removed_remote_session() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let (mut dispatcher, sessions, _, _) = make_persistence_test_dispatcher(config, tmp.path());
-        dispatcher.tui_id = Some("original-owner".into());
-        let sid = "removed-queued-replacement";
-        dispatcher
-            .handle_session_new(&json!({
-                "agent_alias": "test-agent", "chat_mode": "chat", "session_id": sid,
-            }))
-            .await
-            .unwrap();
-        dispatcher.access_policy = RpcAccessPolicy::RemoteSessionOwner;
-        let guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let handle = dispatcher.spawn_handle();
-        let replacement = zeroclaw_spawn::spawn!(async move {
-            handle
-                .handle_session_new(&json!({
-                    "agent_alias": "test-agent", "chat_mode": "acp", "session_id": sid,
-                }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while sessions.session_queue.queue_depth(sid).await < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        sessions.remove(sid).await;
-        drop(guard);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), replacement)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
-        );
-        assert!(sessions.get_agent(sid).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn session_mode_replacement_publication_preserves_original_on_owner_change() {
-        {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let (mut dispatcher, sessions, _, store) =
-                make_persistence_test_dispatcher(config, tmp.path());
-            dispatcher.tui_id = Some("original-owner".into());
-            let sid = "replacement-publication-fence";
-            dispatcher
-                .handle_session_new(&json!({
-                    "agent_alias": "test-agent", "chat_mode": "chat", "session_id": sid,
-                }))
-                .await
-                .unwrap();
-            let original = sessions.get_agent(sid).await.unwrap();
-            let generation = sessions.get_generation(sid).await.unwrap();
-            let history = serde_json::to_value(original.lock().await.history()).unwrap();
-            store
-                .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-                .unwrap();
-            dispatcher.access_policy = RpcAccessPolicy::RemoteSessionOwner;
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let release = Arc::new(tokio::sync::Notify::new());
-            *sessions.test_construction_publication_pause.lock().unwrap() =
-                Some((entered.clone(), release.clone()));
-            let handle = dispatcher.spawn_handle();
-            let replacement = zeroclaw_spawn::spawn!(async move {
-                handle
-                    .handle_session_new(&json!({
-                        "agent_alias": "test-agent", "chat_mode": "acp", "session_id": sid,
-                    }))
-                    .await
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-                .await
-                .unwrap();
-            sessions
-                .resume_existing(
-                    sid,
-                    "test-agent",
-                    &crate::rpc::types::ChatMode::Chat,
-                    Some("new-owner".into()),
-                    None,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            release.notify_one();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), replacement)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(result.is_err());
-            assert!(Arc::ptr_eq(
-                &original,
-                &sessions.get_agent(sid).await.unwrap()
-            ));
-            assert_eq!(sessions.get_generation(sid).await, Some(generation));
-            assert_eq!(
-                serde_json::to_value(original.lock().await.history()).unwrap(),
-                history
-            );
-            assert_eq!(
-                sessions.chat_mode(sid).await,
-                Some(crate::rpc::types::ChatMode::Chat)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn session_mode_replacement_success_restores_target_history() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, tmp.path());
-        let sid = "successful-mode-replacement";
-        acp_store
-            .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-            .unwrap();
-        acp_store
-            .begin_turn_checkpoint(sid, "interrupted-seed", &[])
-            .unwrap();
-        acp_store
-            .finalize_turn_checkpoint_with_context(
-                sid,
-                "interrupted-seed",
-                &[
-                    zeroclaw_api::model_provider::ConversationMessage::Chat(
-                        ChatMessage::assistant("ACP history"),
-                    ),
-                    zeroclaw_api::model_provider::ConversationMessage::Chat(ChatMessage::system(
-                        "transcript-only interruption",
-                    )),
-                ],
-                &[zeroclaw_api::model_provider::ConversationMessage::Chat(
-                    ChatMessage::assistant("ACP history"),
-                )],
-                false,
-            )
-            .unwrap();
-        let plan = vec![zeroclaw_api::plan::PlanEntry {
-            content: "Retained ACP plan".into(),
-            status: zeroclaw_api::plan::PlanStatus::InProgress,
-            priority: zeroclaw_api::plan::PlanPriority::High,
-            active_form: None,
-        }];
-        acp_store.set_plan(sid, &plan).unwrap();
-        chat_backend
-            .append(
-                &format!("rpc_{sid}"),
-                &ChatMessage::assistant("Chat history"),
-            )
-            .unwrap();
-        let mut previous = None;
-        for (mode, expected_history) in [
-            ("chat", "Chat history"),
-            ("acp", "ACP history"),
-            ("chat", "Chat history"),
-        ] {
-            let result = dispatcher
-                .handle_session_new(&json!({
-                    "agent_alias": "test-agent", "chat_mode": mode, "session_id": sid,
-                }))
-                .await
-                .unwrap();
-            assert_eq!(result["message_count"], if mode == "acp" { 2 } else { 1 });
-            let current = sessions.get_agent(sid).await.unwrap();
-            let generation = sessions.get_generation(sid).await.unwrap();
-            if let Some((old_agent, old_generation)) = previous.take() {
-                assert!(!Arc::ptr_eq(&old_agent, &current));
-                assert_eq!(generation, old_generation + 1);
-            }
-            assert!(current.lock().await.history().iter().any(|message| matches!(message,
-                zeroclaw_api::model_provider::ConversationMessage::Chat(chat) if chat.content == expected_history)));
-            assert!(!current.lock().await.history().iter().any(|message| matches!(message,
-                zeroclaw_api::model_provider::ConversationMessage::Chat(chat) if chat.content == "transcript-only interruption")));
-            assert_eq!(
-                sessions.get_plan(sid).await.unwrap().len(),
-                usize::from(mode == "acp")
-            );
-            assert_eq!(sessions.count().await, 1);
-            previous = Some((current, generation));
-        }
-    }
-
-    #[tokio::test]
-    async fn same_id_resume_keeps_live_chat_and_acp_agent_incarnations() {
-        for (session_id, chat_mode) in [("live-chat-resume", "chat"), ("live-acp-resume", "acp")] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let (dispatcher, sessions, _chat_backend, _acp_store) =
-                make_persistence_test_dispatcher(config, tmp.path());
-            let params = json!({
-                "agent_alias": "test-agent",
-                "chat_mode": chat_mode,
-                "session_id": session_id,
-            });
-            dispatcher
-                .handle_session_new_for_test(&params)
-                .await
-                .expect("initial session/new must succeed");
-
-            let predecessor = sessions
-                .get_agent(session_id)
-                .await
-                .expect("live session must own an Agent");
-            let generation = sessions
-                .get_generation(session_id)
-                .await
-                .expect("live session must have a generation");
-            let mut predecessor_guard = predecessor.lock().await;
-            predecessor_guard.seed_conversation_history(vec![
-                zeroclaw_api::model_provider::ConversationMessage::Chat(ChatMessage::assistant(
-                    "predecessor turn",
-                )),
-            ]);
-            let turn_generation = sessions
-                .register_cancel_token(session_id, tokio_util::sync::CancellationToken::new());
-            let queue_guard = sessions
-                .session_queue
-                .acquire(session_id)
-                .await
-                .expect("the active turn should hold the production session permit");
-
-            let resumed = tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                dispatcher.handle_session_new_for_test(&params),
-            )
-            .await
-            .expect("same-mode reattach must not wait for the active session permit")
-            .expect("same-ID reattach must succeed");
-            drop(queue_guard);
-            assert_eq!(resumed["session_id"], session_id);
-            assert_eq!(
-                sessions.get_generation(session_id).await,
-                Some(generation),
-                "same-ID reattach must not publish a successor generation"
-            );
-            let resumed_agent = sessions
-                .get_agent(session_id)
-                .await
-                .expect("reattached session must remain live");
-            assert!(
-                Arc::ptr_eq(&predecessor, &resumed_agent),
-                "the next prompt must use the predecessor Agent and its provider history"
-            );
-            assert!(predecessor_guard.history().iter().any(|message| matches!(
-                message,
-                zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
-                    if chat.content == "predecessor turn"
-            )));
-
-            sessions.remove_cancel_token(session_id, turn_generation);
-            drop(predecessor_guard);
-        }
-    }
-
-    #[tokio::test]
-    async fn rtg_10197_live_acp_reattach_validates_interaction_surface() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, tmp.path());
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "live-surfaced-acp",
-            }))
-            .await
-            .expect("initial surfaced ACP session must succeed");
-        let surfaced_generation = sessions.get_generation("live-surfaced-acp").await.unwrap();
-        for surface in [Some("zerocode_code"), None] {
-            dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "acp",
-                    "interaction_surface": surface,
-                    "session_id": "live-surfaced-acp",
-                }))
-                .await
-                .expect("matching or omitted surface must reattach");
-            assert_eq!(
-                sessions.get_generation("live-surfaced-acp").await,
-                Some(surfaced_generation)
-            );
-        }
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": "live-generic-acp",
-            }))
-            .await
-            .expect("initial generic ACP session must succeed");
-        let generic_generation = sessions.get_generation("live-generic-acp").await.unwrap();
-        let mismatch = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "live-generic-acp",
-            }))
-            .await
-            .expect_err("a live generic ACP session must reject a surfaced reattach");
-        assert_eq!(mismatch.code, INVALID_PARAMS);
-        assert!(mismatch.message.contains("different interaction surface"));
-        assert_eq!(
-            sessions.get_generation("live-generic-acp").await,
-            Some(generic_generation),
-            "rejection must preserve the live incarnation"
-        );
-
-        let unsupported = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "unsupported_surface",
-                "session_id": "live-surfaced-acp",
-            }))
-            .await
-            .expect_err("unsupported surface identifiers must be rejected before reattach");
-        assert_eq!(unsupported.code, INVALID_PARAMS);
-        assert_eq!(
-            sessions.get_generation("live-surfaced-acp").await,
-            Some(surfaced_generation)
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_same_target_replacements_keep_first_admitted_incarnation() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, tmp.path());
-        let session_id = "concurrent-chat-to-acp-replacement";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "chat",
-                "session_id": session_id,
-            }))
-            .await
-            .expect("initial Chat session must succeed");
-        let initial_generation = sessions
-            .get_generation(session_id)
-            .await
-            .expect("initial session must have a generation");
-
-        let admission_guard = sessions
-            .session_queue
-            .acquire(session_id)
-            .await
-            .expect("test should hold replacement admission");
-        let params = json!({
-            "agent_alias": "test-agent",
-            "chat_mode": "acp",
-            "session_id": session_id,
-        });
-
-        let first_handle = dispatcher.spawn_handle();
-        let first_params = params.clone();
-        let first = zeroclaw_spawn::spawn!(async move {
-            first_handle
-                .handle_session_new_for_test(&first_params)
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sessions.session_queue.queue_depth(session_id).await < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("first replacement must queue behind the test permit");
-
-        let second_handle = dispatcher.spawn_handle();
-        let second = zeroclaw_spawn::spawn!(async move {
-            second_handle.handle_session_new_for_test(&params).await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sessions.session_queue.queue_depth(session_id).await < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("second replacement must snapshot the same predecessor and queue");
-
-        drop(admission_guard);
-        first
-            .await
-            .expect("first replacement task must not panic")
-            .expect("first replacement must succeed");
-        second
-            .await
-            .expect("second replacement task must not panic")
-            .expect("second replacement must resume the admitted incarnation");
-
-        assert_eq!(
-            sessions.chat_mode(session_id).await,
-            Some(crate::rpc::types::ChatMode::Acp)
-        );
-        assert_eq!(
-            sessions.get_generation(session_id).await,
-            Some(initial_generation.wrapping_add(1)),
-            "the queued follower must not replace the first admitted ACP incarnation"
-        );
-    }
-
-    #[tokio::test]
-    async fn zerocode_code_surface_injects_context_without_changing_authority() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": "generic-acp",
-            }))
-            .await
-            .expect("generic ACP session should succeed");
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "zerocode-acp",
-            }))
-            .await
-            .expect("ZeroCode ACP session should succeed");
-
-        let generic = sessions.get_agent("generic-acp").await.unwrap();
-        let surfaced = sessions.get_agent("zerocode-acp").await.unwrap();
-        let mut generic_tools = generic
-            .lock()
-            .await
-            .tool_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let surfaced_guard = surfaced.lock().await;
-        let mut surfaced_tools = surfaced_guard
-            .tool_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        generic_tools.sort();
-        surfaced_tools.sort();
-        assert_eq!(
-            surfaced_tools, generic_tools,
-            "interaction context must not grant or remove tools"
-        );
-
-        let prompt = surfaced_guard.system_prompt_for_test().unwrap();
-        assert!(prompt.contains("## Interaction Context"));
-        assert!(prompt.contains("Surface: ZeroCode Code (ACP)"));
-        assert!(prompt.contains("this description grants no capabilities"));
-        drop(surfaced_guard);
-
-        assert_eq!(
-            acp_store
-                .load_session("zerocode-acp")
-                .unwrap()
-                .unwrap()
-                .interaction_surface
-                .as_deref(),
-            Some("zerocode_code")
-        );
-    }
-
-    #[tokio::test]
-    async fn session_new_rejects_surface_claims_outside_the_closed_contract() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        for params in [
-            json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "chat",
-                "interaction_surface": "zerocode_code",
-                "session_id": "wrong-mode",
-            }),
-            json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "caller_defined_surface",
-                "session_id": "unknown-surface",
-            }),
-        ] {
-            let sid = params["session_id"].as_str().unwrap().to_string();
-            let err = dispatcher
-                .handle_session_new_for_test(&params)
-                .await
-                .expect_err("untrusted surface claims must be rejected");
-            assert_eq!(err.code, INVALID_PARAMS);
-            assert!(sessions.get_agent(&sid).await.is_none());
-        }
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "interaction_context": {
-                    "prompt": "CLIENT_AUTHORED_PROMPT_MUST_NOT_APPEAR",
-                    "tools": "grant_everything"
-                },
-                "session_id": "ignored-client-prose",
-            }))
-            .await
-            .expect("unknown client prose must be ignored, not consumed as context");
-        let agent = sessions.get_agent("ignored-client-prose").await.unwrap();
-        let prompt = agent.lock().await.system_prompt_for_test().unwrap();
-        assert!(!prompt.contains("CLIENT_AUTHORED_PROMPT_MUST_NOT_APPEAR"));
-        assert!(!prompt.contains("grant_everything"));
-    }
-
-    #[tokio::test]
-    async fn resumed_acp_session_preserves_surface_and_rejects_mismatch() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "surface-resume",
-            }))
-            .await
-            .expect("initial session/new should succeed");
-        assert!(sessions.remove("surface-resume").await);
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": "surface-resume",
-            }))
-            .await
-            .expect("an older client may omit the surface without relabelling it");
-        let restored = sessions.get_agent("surface-resume").await.unwrap();
-        assert!(
-            restored
-                .lock()
-                .await
-                .system_prompt_for_test()
-                .unwrap()
-                .contains("Surface: ZeroCode Code (ACP)")
-        );
-        assert!(sessions.remove("surface-resume").await);
-
-        acp_store
-            .create_session_with_interaction_surface(
-                "surface-mismatch",
-                "test-agent",
-                "/tmp/test-agent",
-                Some("another_surface"),
-                None,
-            )
-            .unwrap();
-        let err = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "surface-mismatch",
-            }))
-            .await
-            .expect_err("surface mismatch must be rejected");
-        assert_eq!(err.code, INVALID_PARAMS);
-        assert!(err.message.contains("different interaction surface"));
-        assert!(sessions.get_agent("surface-mismatch").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn acp_session_new_resume_rejects_surface_before_checkpoint_recovery() {
-        for (requested, expected_error) in [
-            (Some("zerocode_code"), "different interaction surface"),
-            (None, "unsupported interaction surface"),
-        ] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = "surface-checkpoint-rejection";
-            acp_store
-                .create_session_with_interaction_surface(
-                    sid,
-                    "test-agent",
-                    "/tmp/test-agent",
-                    Some("another_surface"),
-                    None,
-                )
-                .unwrap();
-            let history = vec![ConversationMessage::Chat(ChatMessage::user(
-                "saved question",
-            ))];
-            acp_store.append_turn(sid, &history).unwrap();
-            let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-            acp_store
-                .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-                .unwrap();
-
-            for cwd in [None, Some("/tmp/explicit-resume-cwd")] {
-                let err = dispatcher
-                    .handle_session_new_for_test(&json!({
-                        "agent_alias": "test-agent",
-                        "chat_mode": "acp",
-                        "session_id": sid,
-                        "interaction_surface": requested,
-                        "cwd": cwd,
-                    }))
-                    .await
-                    .expect_err("surface rejection must precede checkpoint recovery");
-                assert_eq!(err.code, INVALID_PARAMS);
-                assert!(err.message.contains(expected_error));
-                assert!(sessions.get_agent(sid).await.is_none());
-                let saved = acp_store.load_session(sid).unwrap().unwrap();
-                assert_eq!(
-                    saved.interaction_surface.as_deref(),
-                    Some("another_surface")
-                );
-                assert_eq!(
-                    serde_json::to_value(&saved.messages).unwrap(),
-                    serde_json::to_value(&history).unwrap(),
-                    "rejection must leave saved history unchanged"
-                );
-            }
-            assert!(
-                acp_store
-                    .recover_turn_checkpoint(sid, "test recovery")
-                    .unwrap()
-            );
-            let recovered = acp_store.load_session(sid).unwrap().unwrap();
-            assert_eq!(recovered.messages.len(), history.len() + 2);
-            assert_eq!(
-                serde_json::to_value(&recovered.messages[history.len()]).unwrap(),
-                serde_json::to_value(&pending).unwrap(),
-                "rejection must preserve the pending checkpoint content"
-            );
-            assert!(
-                !acp_store
-                    .recover_turn_checkpoint(sid, "test recovery")
-                    .unwrap()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn acp_session_new_resume_recovers_checkpoint_after_surface_validation() {
-        for (stored, requested) in [
-            (Some("zerocode_code"), Some("zerocode_code")),
-            (Some("zerocode_code"), None),
-            (None, Some("zerocode_code")),
-        ] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = "surface-checkpoint-recovery";
-            acp_store
-                .create_session_with_interaction_surface(
-                    sid,
-                    "test-agent",
-                    "/tmp/test-agent",
-                    stored,
-                    None,
-                )
-                .unwrap();
-            let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-            acp_store
-                .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-                .unwrap();
-            let params = json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-                "interaction_surface": requested,
-            });
-            dispatcher
-                .handle_session_new_for_test(&params)
-                .await
-                .unwrap();
-            let recovered = acp_store.load_session(sid).unwrap().unwrap();
-            assert_eq!(
-                recovered.interaction_surface.as_deref(),
-                Some("zerocode_code")
-            );
-            assert_eq!(recovered.messages.len(), 2);
-            assert_eq!(
-                serde_json::to_value(&recovered.messages[0]).unwrap(),
-                serde_json::to_value(&pending).unwrap()
-            );
-            let agent = sessions.get_agent(sid).await.unwrap();
-            assert!(agent.lock().await.history().iter().any(|message| {
-                serde_json::to_value(message).unwrap() == serde_json::to_value(&pending).unwrap()
-            }));
-            assert!(
-                !acp_store
-                    .recover_turn_checkpoint(sid, "test recovery")
-                    .unwrap()
-            );
-            assert!(sessions.remove(sid).await);
-            dispatcher
-                .handle_session_new_for_test(&params)
-                .await
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(acp_store.load_session(sid).unwrap().unwrap().messages)
-                    .unwrap(),
-                serde_json::to_value(&recovered.messages).unwrap(),
-                "reattachment must not duplicate recovered history"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn resumed_legacy_acp_session_binds_first_validated_surface_once() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        acp_store
-            .create_session("legacy-surface", "test-agent", "/tmp/test-agent", None)
-            .unwrap();
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "interaction_surface": "zerocode_code",
-                "session_id": "legacy-surface",
-            }))
-            .await
-            .expect("a validated surface should bind an unlabelled legacy session");
-        assert_eq!(
-            acp_store
-                .load_session("legacy-surface")
-                .unwrap()
-                .unwrap()
-                .interaction_surface
-                .as_deref(),
-            Some("zerocode_code")
-        );
     }
 
     #[tokio::test]
@@ -33076,200 +32272,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_persistence_replaces_transcript_with_the_authoritative_history() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "trim-at-cap";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-        let existing = (0..50)
-            .map(|index| ConversationMessage::Chat(ChatMessage::user(format!("old-{index}"))))
-            .collect::<Vec<_>>();
-        store.append_turn(sid, &existing).unwrap();
-
-        let new_messages = vec![
-            ConversationMessage::Chat(ChatMessage::user("new-user")),
-            ConversationMessage::Chat(ChatMessage::assistant("new-assistant")),
-        ];
-        let outcome = Ok(TurnOutcome::Completed {
-            text: "new-assistant".into(),
-            messages: new_messages.clone(),
-            safeguard_fallback: None,
-            final_context_limits: None,
-        });
-        // The caller's snapshot of the agent's authoritative post-turn
-        // history — here, the agent's loop retained everything and appended
-        // the new turn, so it's the full existing set plus the new turn. A
-        // caller whose loop trimmed older turns would pass a shorter slice,
-        // and the store must reflect exactly that, not append on top of the
-        // 50 rows already on disk.
-        let full_history: Vec<_> = existing
-            .iter()
-            .cloned()
-            .chain(new_messages.iter().cloned())
-            .collect();
-
-        assert_eq!(
-            persist_acp_turn(&store, sid, &outcome, full_history.clone(), false).await,
-            None
-        );
-
-        let restored = store.load_session(sid).unwrap().unwrap();
-        assert_eq!(restored.messages.len(), full_history.len());
-        assert_eq!(
-            serde_json::to_value(&restored.messages[50..]).unwrap(),
-            serde_json::to_value(&new_messages).unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_persistence_appends_complete_pretrim_delta_at_cap() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "trim-at-cap-checkpoint";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-        let existing = (0..50)
-            .map(|index| ConversationMessage::Chat(ChatMessage::user(format!("old-{index}"))))
-            .collect::<Vec<_>>();
-        store.append_turn(sid, &existing).unwrap();
-        let new_messages = vec![
-            ConversationMessage::Chat(ChatMessage::user("new-user")),
-            ConversationMessage::Chat(ChatMessage::assistant("new-assistant")),
-        ];
-        let outcome = Ok(TurnOutcome::Completed {
-            text: "new-assistant".into(),
-            messages: new_messages.clone(),
-            safeguard_fallback: None,
-            final_context_limits: None,
-        });
-        store
-            .begin_turn_checkpoint(sid, "turn-1", &new_messages[..1])
-            .unwrap();
-        store
-            .append_turn_checkpoint(sid, "turn-1", &new_messages[1..])
-            .unwrap();
-        assert_eq!(
-            finish_acp_checkpoint(&store, sid, "turn-1", &outcome).await,
-            Ok(AcpCheckpointFinish::Finalized)
-        );
-        let restored = store.load_session(sid).unwrap().unwrap();
-        assert_eq!(restored.messages.len(), 52);
-        assert_eq!(
-            serde_json::to_value(&restored.messages[50..]).unwrap(),
-            serde_json::to_value(&new_messages).unwrap()
-        );
-    }
-
-    #[test]
-    fn checkpoint_projection_keeps_visible_events_without_reasoning() {
-        let chunk = checkpoint_fragment_for_event(&TurnEvent::Chunk {
-            delta: "checking".to_string(),
-        });
-        let call = checkpoint_fragment_for_event(&TurnEvent::ToolCall {
-            id: "call-1".to_string(),
-            name: "shell".to_string(),
-            args: serde_json::json!({"command": "pwd"}),
-        });
-        let result = checkpoint_fragment_for_event(&TurnEvent::ToolResult {
-            id: "call-1".to_string(),
-            name: "shell".to_string(),
-            output: "/tmp".to_string(),
-            artifact: None,
-        });
-        assert!(
-            checkpoint_fragment_for_event(&TurnEvent::Thinking {
-                delta: "hidden".to_string(),
-            })
-            .is_none()
-        );
-        assert!(matches!(
-            chunk,
-            Some(ConversationMessage::Chat(chat))
-                if chat.role == "assistant" && chat.content == "checking"
-        ));
-        assert!(matches!(
-            call,
-            Some(ConversationMessage::AssistantToolCalls {
-                text: None,
-                tool_calls,
-                reasoning_content: None,
-            }) if tool_calls[0].id == "call-1"
-        ));
-        assert!(matches!(
-            result,
-            Some(ConversationMessage::ToolResults(results))
-                if results[0].tool_call_id == "call-1" && results[0].content == "/tmp"
-        ));
-    }
-
-    #[test]
-    fn checkpoint_projection_bounds_tool_output() {
-        let output = "x".repeat(16 * 1024 + 10);
-        let fragment = checkpoint_fragment_for_event(&TurnEvent::ToolResult {
-            id: "call-1".to_string(),
-            name: "shell".to_string(),
-            output,
-            artifact: None,
-        });
-        assert!(matches!(
-            fragment,
-            Some(ConversationMessage::ToolResults(results))
-                if results[0].content.ends_with("…[truncated]")
-                    && results[0].content.len() <= 16 * 1024 + "…[truncated]".len()
-        ));
-    }
-
-    #[test]
-    fn acp_cancel_projection_neutralizes_only_the_terminal_synthetic_marker() {
-        let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-        let neutral = crate::i18n::get_required_cli_string("turn-stream-interrupted");
-        let authored = format!("model-authored {marker}");
-        let outcome = Ok(TurnOutcome::Cancelled {
-            partial_text: format!("{authored}\n\n{marker}"),
-            messages: vec![
-                ConversationMessage::Chat(ChatMessage::user("question")),
-                ConversationMessage::Chat(ChatMessage::assistant(format!(
-                    "{authored}\n\n{marker}"
-                ))),
-            ],
-        });
-
-        let transcript = acp_checkpoint_transcript_messages(&outcome).unwrap();
-        assert!(matches!(
-            transcript.as_slice(),
-            [
-                ..,
-                ConversationMessage::Chat(message),
-                ConversationMessage::Chat(neutral_message)
-            ] if message.role == "assistant"
-                && message.content == authored
-                && neutral_message.role == "system"
-                && neutral_message.content == neutral
-        ));
-        let provider =
-            zeroclaw_infra::acp_session_store::AcpSessionStore::provider_safe_history(&transcript);
-        assert!(!provider.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat) if chat.content == neutral
-        )));
-
-        let model_authored = vec![
-            ConversationMessage::Chat(ChatMessage::assistant(authored.clone())),
-            ConversationMessage::Chat(ChatMessage::assistant("following text")),
-        ];
-        let preserved = project_acp_transcript_messages(model_authored);
-        assert!(matches!(
-            preserved.as_slice(),
-            [
-                ConversationMessage::Chat(authored_message),
-                ConversationMessage::Chat(following_message)
-            ] if authored_message.content == authored
-                && following_message.content == "following text"
-        ));
-    }
-
-    #[tokio::test]
     async fn checkpoint_notification_waits_for_write() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let rpc = Arc::new(RpcOutbound::new(tx));
@@ -33295,732 +32297,6 @@ mod tests {
         release_tx.send(()).unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(rx.try_recv().unwrap(), r#"{"type":"ready"}"#);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_events_restore_transcript_and_provider_safe_history() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let rpc = Arc::new(RpcOutbound::new(tx));
-        let session_id = "checkpoint-safe-history";
-        let turn_id = "turn-safe-history";
-        let initial = [ConversationMessage::Chat(ChatMessage::user("question"))];
-        store
-            .create_session(session_id, "agent", "/tmp", None)
-            .unwrap();
-        store
-            .begin_turn_checkpoint(session_id, turn_id, &initial)
-            .unwrap();
-
-        let events = [
-            TurnEvent::Chunk {
-                delta: "partial".into(),
-            },
-            TurnEvent::Thinking {
-                delta: "private".into(),
-            },
-            TurnEvent::ToolCall {
-                id: "call-1".into(),
-                name: "shell".into(),
-                args: serde_json::json!({"command": "pwd"}),
-            },
-            TurnEvent::ToolResult {
-                id: "call-1".into(),
-                name: "shell".into(),
-                output: "/tmp".into(),
-                artifact: None,
-            },
-        ];
-        for event in &events {
-            persist_checkpoint_event_before_notification(
-                Some(&store),
-                Some(turn_id),
-                session_id,
-                event,
-                &rpc,
-            )
-            .await
-            .unwrap();
-        }
-        assert_eq!(rx.len(), 4, "every visible event must notify after storage");
-
-        assert!(
-            store
-                .recover_turn_checkpoint(session_id, "turn-stream-interrupted")
-                .unwrap()
-        );
-        let restored = store.load_session(session_id).unwrap().unwrap();
-        let expected = vec![
-            initial[0].clone(),
-            ConversationMessage::AssistantToolCalls {
-                text: Some("partial".into()),
-                tool_calls: vec![ToolCall {
-                    id: "call-1".into(),
-                    name: "shell".into(),
-                    arguments: r#"{"command":"pwd"}"#.into(),
-                    extra_content: None,
-                }],
-                reasoning_content: None,
-            },
-            ConversationMessage::ToolResults(vec![ToolResultMessage {
-                tool_call_id: "call-1".into(),
-                tool_name: "shell".into(),
-                content: "/tmp".into(),
-            }]),
-            ConversationMessage::Chat(ChatMessage::system("turn-stream-interrupted")),
-        ];
-        assert_eq!(
-            serde_json::to_value(&restored.messages).unwrap(),
-            serde_json::to_value(&expected).unwrap(),
-            "recovery must preserve narration, paired tools and the marker in order"
-        );
-
-        let provider_history =
-            zeroclaw_infra::acp_session_store::AcpSessionStore::provider_safe_history(
-                &restored.messages,
-            );
-        assert_eq!(
-            serde_json::to_value(&provider_history).unwrap(),
-            serde_json::to_value(&expected[..3]).unwrap(),
-            "provider replay must retain the exact completed exchange without the marker"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_persistence_replace_drops_turns_the_caller_no_longer_retains() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "trim-drops-old-turns";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-        let existing = (0..10)
-            .map(|index| ConversationMessage::Chat(ChatMessage::user(format!("old-{index}"))))
-            .collect::<Vec<_>>();
-        store.append_turn(sid, &existing).unwrap();
-
-        let new_messages = vec![ConversationMessage::Chat(ChatMessage::assistant(
-            "new-assistant",
-        ))];
-        let outcome = Ok(TurnOutcome::Completed {
-            text: "new-assistant".into(),
-            messages: new_messages.clone(),
-            safeguard_fallback: None,
-            final_context_limits: None,
-        });
-        // Simulate the agent's loop dropping the oldest 8 turns to fit the
-        // budget: the caller's authoritative snapshot has only the newest 2
-        // old turns plus the new one, not all 10 + the new one.
-        let full_history: Vec<_> = existing[8..]
-            .iter()
-            .cloned()
-            .chain(new_messages.iter().cloned())
-            .collect();
-
-        assert_eq!(
-            persist_acp_turn(&store, sid, &outcome, full_history.clone(), false).await,
-            None
-        );
-
-        let restored = store.load_session(sid).unwrap().unwrap();
-        assert_eq!(
-            restored.messages.len(),
-            3,
-            "the store must reflect exactly the caller's authoritative history, not the old \
-             10 rows plus an appended delta"
-        );
-        assert_eq!(
-            serde_json::to_value(&restored.messages).unwrap(),
-            serde_json::to_value(&full_history).unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_checkpoint_write_does_not_notify() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let rpc = Arc::new(RpcOutbound::new(tx));
-        let session_id = "checkpoint-write-failure";
-        store
-            .create_session(session_id, "agent", "/tmp", None)
-            .unwrap();
-        store
-            .begin_turn_checkpoint(session_id, "turn-live", &[])
-            .unwrap();
-
-        let error = persist_checkpoint_event_before_notification(
-            Some(&store),
-            Some("stale-turn"),
-            session_id,
-            &TurnEvent::Chunk {
-                delta: "must-not-emit".into(),
-            },
-            &rpc,
-        )
-        .await
-        .expect_err("a stale turn ID must fail the checkpoint append");
-        assert_eq!(error, "ACP turn checkpoint identity mismatch");
-        assert!(
-            rx.try_recv().is_err(),
-            "failed writes must not notify clients"
-        );
-    }
-
-    #[tokio::test]
-    async fn real_trim_notifications_commit_retention_before_reopen() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "trim-notification-recovery";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-        store
-            .append_turn(
-                sid,
-                &[ConversationMessage::Chat(ChatMessage::user("archived"))],
-            )
-            .unwrap();
-        store
-            .begin_turn_checkpoint(
-                sid,
-                "current",
-                &[ConversationMessage::Chat(ChatMessage::user("first"))],
-            )
-            .unwrap();
-        let mut agent = crate::agent::agent::Agent::builder()
-            .model_provider(Box::new(DummyModelProvider))
-            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                vec![],
-            ))
-            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-            .observer(Arc::new(crate::observability::noop::NoopObserver))
-            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-            .workspace_dir(tmp.path().to_path_buf())
-            .structured_max_history_turns(1)
-            .build()
-            .unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let rpc = Arc::new(RpcOutbound::new(tx));
-        for latest in ["second", "third"] {
-            let event = agent
-                .seed_history_with_event(&[
-                    ChatMessage::user("dropped"),
-                    ChatMessage::assistant("dropped answer"),
-                    ChatMessage::user(latest),
-                    ChatMessage::assistant("retained answer"),
-                ])
-                .expect("turn-cap producer must trim");
-            let error = persist_checkpoint_event_before_notification(
-                Some(&store),
-                Some("stale"),
-                sid,
-                &event,
-                &rpc,
-            )
-            .await
-            .expect_err("stale identity must reject the write");
-            assert!(error.contains("identity mismatch"));
-            assert!(
-                rx.try_recv().is_err(),
-                "failed trim persistence must not notify"
-            );
-            persist_checkpoint_event_before_notification(
-                Some(&store),
-                Some("current"),
-                sid,
-                &event,
-                &rpc,
-            )
-            .await
-            .unwrap();
-            assert!(
-                rx.try_recv().is_ok(),
-                "notice follows successful persistence"
-            );
-            let persisted = store.load_session(sid).unwrap().unwrap();
-            assert!(
-                serde_json::to_string(&persisted.retained_context)
-                    .unwrap()
-                    .contains(latest)
-            );
-        }
-        persist_checkpoint_event_before_notification(
-            Some(&store),
-            Some("current"),
-            sid,
-            &TurnEvent::Chunk {
-                delta: "later progress".into(),
-            },
-            &rpc,
-        )
-        .await
-        .unwrap();
-        drop(store);
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        assert!(store.recover_turn_checkpoint(sid, "interrupted").unwrap());
-        let recovered = store.load_session(sid).unwrap().unwrap();
-        let retained = serde_json::to_string(&recovered.retained_context).unwrap();
-        assert!(retained.contains("third"));
-        assert!(!retained.contains("second"));
-        assert!(!retained.contains("archived"));
-        assert_eq!(retained.matches("later progress").count(), 1);
-        let transcript = serde_json::to_string(&recovered.messages).unwrap();
-        assert!(transcript.contains("archived"));
-        assert!(transcript.contains("first"));
-        drop(store);
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        assert!(!store.recover_turn_checkpoint(sid, "interrupted").unwrap());
-        assert_eq!(
-            serde_json::to_string(&store.load_session(sid).unwrap().unwrap().messages).unwrap(),
-            transcript
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_prompt_two_observed_trims_survive_abort_and_reopen() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (mut dispatcher, sessions, _, store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = "two-trim-abort";
-            store
-                .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-                .unwrap();
-            let original: Vec<_> = [("oldest", 16000), ("middle", 8000), ("recent", 4000)]
-                .into_iter()
-                .flat_map(|(label, size)| {
-                    [
-                        ConversationMessage::Chat(ChatMessage::user(format!(
-                            "{label} {}",
-                            "x".repeat(size)
-                        ))),
-                        ConversationMessage::Chat(ChatMessage::assistant(format!(
-                            "{label} answer"
-                        ))),
-                    ]
-                })
-                .collect();
-            store.append_turn(sid, &original).unwrap();
-            let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let mut agent = crate::agent::Agent::builder()
-                .model_provider(Box::new(GatedCheckpointProvider {
-                    release: std::sync::Mutex::new(Some(release_rx)),
-                    overflows_left: std::sync::atomic::AtomicUsize::new(2),
-                    emit_tools: true,
-                }))
-                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                    vec![],
-                ))
-                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-                .observer(Arc::new(crate::observability::noop::NoopObserver))
-                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-                .workspace_dir(tmp.path().to_path_buf())
-                .agent_alias("test-agent".into())
-                .build()
-                .unwrap();
-            agent.seed_conversation_history(original);
-            sessions
-                .insert(
-                    sid.into(),
-                    crate::rpc::session::RpcSession::new(
-                        agent,
-                        "test-agent",
-                        tmp.path().to_str().unwrap(),
-                        crate::rpc::types::ChatMode::Acp,
-                    ),
-                )
-                .await
-                .unwrap();
-            let live = sessions.get_agent(sid).await.unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-            dispatcher.rpc = Arc::new(RpcOutbound::new(tx));
-            let handle = dispatcher.spawn_handle();
-            let mut prompt = zeroclaw_spawn::spawn!(async move {
-                handle
-                    .handle_session_prompt(&json!({"session_id": sid, "prompt": "current request"}))
-                    .await
-            });
-            let mut trims = 0;
-            loop {
-                let raw = tokio::select! {
-                    result = &mut prompt => panic!("prompt ended before the expected trims and prefix: {result:?}"),
-                    raw = rx.recv() => raw.expect("prompt notifications"),
-                };
-                let notification: Value = serde_json::from_str(&raw).unwrap();
-                if notification["params"]["dropped_messages"]
-                    .as_u64()
-                    .is_some_and(|n| n > 0)
-                {
-                    trims += 1;
-                    assert!(
-                        store
-                            .load_session(sid)
-                            .unwrap()
-                            .unwrap()
-                            .retained_context
-                            .is_some(),
-                        "each observed notice follows its durable snapshot"
-                    );
-                }
-                if notification["params"]["text"] == "saved prefix" {
-                    break;
-                }
-            }
-            assert_eq!(trims, 2);
-            prompt.abort();
-            assert!(prompt.await.unwrap_err().is_cancelled());
-            // Abort-on-drop owns the provider task; acquiring the Agent proves
-            // that task released it before simulating process loss/reopen.
-            drop(live.lock().await);
-            sessions.remove(sid).await;
-            drop(dispatcher);
-            drop(store);
-            let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
-            assert!(store.recover_turn_checkpoint(sid, "interrupted").unwrap());
-            let restored = store.load_session(sid).unwrap().unwrap();
-            let model = restored.retained_context.unwrap();
-            let json = serde_json::to_string(&model).unwrap();
-            assert!(!json.contains("oldest"));
-            assert!(!json.contains("middle"));
-            assert!(json.contains("recent"));
-            assert_eq!(json.matches("saved prefix").count(), 1);
-            assert_eq!(json.matches("streamed tool result").count(), 1);
-            assert!(
-                model
-                    .iter()
-                    .any(|m| matches!(m, ConversationMessage::AssistantToolCalls { .. }))
-            );
-            assert!(
-                model
-                    .iter()
-                    .any(|m| matches!(m, ConversationMessage::ToolResults(_)))
-            );
-            assert!(
-                !model
-                    .iter()
-                    .any(|m| matches!(m, ConversationMessage::Chat(chat) if chat.role == "system"))
-            );
-            let visible = serde_json::to_value(restored.messages).unwrap();
-            assert!(visible.to_string().contains("oldest"));
-            assert!(visible.to_string().contains("middle"));
-            drop(store);
-            let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
-            assert!(!store.recover_turn_checkpoint(sid, "interrupted").unwrap());
-            assert_eq!(
-                serde_json::to_value(store.load_session(sid).unwrap().unwrap().messages).unwrap(),
-                visible
-            );
-        })
-        .await
-        .expect("prompt/trim/abort/reopen must complete within the deadlock bound");
-    }
-
-    #[tokio::test]
-    async fn later_checkpoint_write_failure_preserves_prefix_for_rehydration() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (mut dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let (hook, end_count) = EndCountingHook::new();
-        let mut runner = crate::hooks::HookRunner::new();
-        runner.register(Box::new(hook));
-        Arc::get_mut(&mut dispatcher.ctx).unwrap().hooks = Some(Arc::new(runner));
-        let sid = "checkpoint-later-write-failure";
-        acp_store
-            .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-            .unwrap();
-
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let agent = crate::agent::agent::Agent::builder()
-            .model_provider(Box::new(GatedCheckpointProvider {
-                release: std::sync::Mutex::new(Some(release_rx)),
-                overflows_left: std::sync::atomic::AtomicUsize::new(0),
-                emit_tools: false,
-            }))
-            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                vec![],
-            ))
-            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-            .observer(Arc::new(crate::observability::noop::NoopObserver))
-            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-            .workspace_dir(tmp.path().to_path_buf())
-            .agent_alias("test-agent".to_string())
-            .build()
-            .unwrap();
-        sessions
-            .insert(
-                sid.to_string(),
-                crate::rpc::session::RpcSession::new(
-                    agent,
-                    "test-agent",
-                    tmp.path().to_str().unwrap(),
-                    crate::rpc::types::ChatMode::Acp,
-                ),
-            )
-            .await
-            .unwrap();
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        dispatcher.rpc = Arc::new(RpcOutbound::new(tx));
-        let prompt_handle = dispatcher.spawn_handle();
-        let prompt = zeroclaw_spawn::spawn!(async move {
-            prompt_handle
-                .handle_session_prompt(&json!({
-                    "session_id": sid,
-                    "prompt": "retain committed progress",
-                }))
-                .await
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let raw = rx
-                    .recv()
-                    .await
-                    .expect("prompt output channel must remain open");
-                let notification: Value = serde_json::from_str(&raw).unwrap();
-                if notification["params"]["text"] == "saved prefix" {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the first fragment must be committed and emitted before failure injection");
-
-        let conn = rusqlite::Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_later_checkpoint_append
-             BEFORE INSERT ON acp_turn_checkpoint_events
-             WHEN NEW.payload LIKE '%later fragment%'
-             BEGIN
-                 SELECT RAISE(FAIL, 'injected later checkpoint append failure');
-             END;",
-        )
-        .unwrap();
-        drop(conn);
-        release_tx.send(()).unwrap();
-
-        let error = prompt
-            .await
-            .expect("prompt task must not panic")
-            .expect_err("the injected checkpoint append failure must fail the turn");
-        assert!(
-            error
-                .message
-                .contains("injected later checkpoint append failure")
-                || error.message.contains("Failed to persist ACP turn"),
-            "unexpected checkpoint failure: {error:?}"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "a failed checkpoint writer must remove the divergent live owner"
-        );
-        assert_eq!(
-            end_count.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "forced removal after a later checkpoint failure must pair session_start with session_end"
-        );
-        while let Ok(raw) = rx.try_recv() {
-            assert!(
-                !raw.contains("later fragment"),
-                "a fragment whose checkpoint append failed must not be emitted"
-            );
-        }
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("the next session/new must recover the retained checkpoint");
-        let restored = acp_store.load_session(sid).unwrap().unwrap();
-        assert!(restored.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "assistant" && chat.content == "saved prefix"
-        )));
-        assert!(!restored.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat) if chat.content.contains("later fragment")
-        )));
-        assert!(restored.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "system"
-                    && chat.content
-                        == crate::i18n::get_required_cli_string("turn-stream-interrupted")
-        )));
-    }
-
-    #[tokio::test]
-    async fn acp_seed_trim_write_failure_leaves_no_live_owner_or_notice() {
-        for lazy in [false, true] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let mut config = make_acp_test_config(&tmp);
-            config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
-            config.runtime_profiles.insert(
-                "default".into(),
-                zeroclaw_config::schema::RuntimeProfileConfig {
-                    max_history_messages: Some(1),
-                    ..Default::default()
-                },
-            );
-            let data_dir = config.data_dir.clone();
-            let (mut dispatcher, sessions, _, store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = "seed-write-failure";
-            store
-                .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-                .unwrap();
-            let original = vec![
-                ConversationMessage::Chat(ChatMessage::user("old request")),
-                ConversationMessage::Chat(ChatMessage::assistant("old response")),
-                ConversationMessage::Chat(ChatMessage::user("new request")),
-                ConversationMessage::Chat(ChatMessage::assistant("new response")),
-            ];
-            store.append_turn(sid, &original).unwrap();
-            let conn =
-                rusqlite::Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-            conn.execute_batch("CREATE TRIGGER reject_retained_seed BEFORE UPDATE OF retained_context_json ON acp_sessions BEGIN SELECT RAISE(FAIL, 'seed write rejected'); END;").unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-            dispatcher.rpc = Arc::new(RpcOutbound::new(tx));
-            if lazy {
-                let _admission = sessions.session_queue.acquire(sid).await.unwrap();
-                assert!(
-                    dispatcher
-                        .rehydrate_reaped_session_under_guard(
-                            sid,
-                            None,
-                            dispatcher.stamped_grants(),
-                        )
-                        .await
-                        .expect("an operator's rehydration is never refused")
-                        .is_none()
-                );
-            } else {
-                assert!(dispatcher.handle_session_new_for_test(&json!({"agent_alias": "test-agent", "chat_mode": "acp", "session_id": sid})).await.is_err());
-            }
-            assert!(sessions.get_agent(sid).await.is_none());
-            while let Ok(raw) = rx.try_recv() {
-                assert!(!raw.contains("history_trimmed"));
-            }
-            let durable = store.load_session(sid).unwrap().unwrap();
-            assert!(durable.retained_context.is_none());
-            assert_eq!(
-                serde_json::to_value(durable.messages).unwrap(),
-                serde_json::to_value(&original).unwrap()
-            );
-            conn.execute_batch("DROP TRIGGER reject_retained_seed")
-                .unwrap();
-            dispatcher
-                .handle_session_new_for_test(
-                    &json!({"agent_alias": "test-agent", "chat_mode": "acp", "session_id": sid}),
-                )
-                .await
-                .unwrap();
-            assert!(sessions.get_agent(sid).await.is_some());
-            assert!(
-                store
-                    .load_session(sid)
-                    .unwrap()
-                    .unwrap()
-                    .retained_context
-                    .is_some()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn acp_persistence_preserves_empty_cancel_and_failed_turns_for_recovery() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "no-turn-delta";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-
-        let empty = Ok(TurnOutcome::Cancelled {
-            partial_text: String::new(),
-            messages: Vec::new(),
-        });
-        let initial = [ConversationMessage::Chat(ChatMessage::user("question"))];
-        store
-            .begin_turn_checkpoint(sid, "turn-cancelled", &initial)
-            .unwrap();
-        assert_eq!(
-            finish_acp_checkpoint(&store, sid, "turn-cancelled", &empty).await,
-            Ok(AcpCheckpointFinish::RecoveryRequired)
-        );
-        assert!(store.recover_turn_checkpoint(sid, "interrupted").unwrap());
-
-        let failed = Err(crate::rpc::turn::TurnError::AgentError("failed".into()));
-        let failed_sid = "failed-turn";
-        store
-            .create_session(failed_sid, "agent", "/tmp", None)
-            .unwrap();
-        store
-            .begin_turn_checkpoint(failed_sid, "turn-failed", &initial)
-            .unwrap();
-        assert_eq!(
-            finish_acp_checkpoint(&store, failed_sid, "turn-failed", &failed).await,
-            Ok(AcpCheckpointFinish::RecoveryRequired)
-        );
-        assert!(
-            store
-                .load_session(failed_sid)
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty()
-        );
-        assert!(
-            store
-                .recover_turn_checkpoint(failed_sid, "interrupted")
-                .unwrap()
-        );
-        assert!(
-            !store
-                .recover_turn_checkpoint(failed_sid, "interrupted")
-                .unwrap()
-        );
-        assert!(store.load_session(failed_sid).unwrap().unwrap().messages.iter().any(|message| matches!(message, ConversationMessage::Chat(chat) if chat.content == "question")));
-    }
-
-    #[tokio::test]
-    async fn acp_persistence_skips_empty_and_failed_turns() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
-        let sid = "no-turn-delta-legacy";
-        store.create_session(sid, "agent", "/tmp", None).unwrap();
-        let empty = Ok(TurnOutcome::Cancelled {
-            partial_text: String::new(),
-            messages: Vec::new(),
-        });
-        assert_eq!(
-            persist_acp_turn(&store, sid, &empty, Vec::new(), false).await,
-            None
-        );
-        let failed = Err(crate::rpc::turn::TurnError::AgentError("failed".into()));
-        assert_eq!(
-            persist_acp_turn(&store, sid, &failed, Vec::new(), false).await,
-            None
-        );
-        assert!(
-            store
-                .load_session(sid)
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty()
-        );
     }
 
     fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
@@ -34065,175 +32341,6 @@ mod tests {
         config
     }
 
-    #[tokio::test]
-    async fn config_map_key_rename_uses_agent_cascade() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_agent_rename_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let result = dispatcher
-            .handle_config_map_key_rename(&json!({
-                "path": "agents",
-                "from": "alpha",
-                "to": "beta"
-            }))
-            .await
-            .expect("agent rename must succeed");
-
-        assert_eq!(result["renamed"], true);
-        assert_eq!(result["path"], "agents");
-        assert_eq!(result["from"], "alpha");
-        assert_eq!(result["to"], "beta");
-        assert!(result["rewritten"].as_u64().is_some_and(|count| count > 2));
-        assert!(
-            result.get("warnings").is_none(),
-            "test stores should make owned-state cascade warning-free: {result:?}"
-        );
-
-        let config = dispatcher.ctx.config.read().clone();
-        assert!(!config.agents.contains_key("alpha"));
-        assert!(config.agents.contains_key("beta"));
-        assert_eq!(config.heartbeat.agent, "beta");
-        assert_eq!(config.acp.default_agent.as_deref(), Some("beta"));
-        assert_eq!(
-            config.agents["beta"].delegates,
-            vec![zeroclaw_config::schema::DelegateTargetConfig::bounded(
-                "beta"
-            )]
-        );
-        assert!(
-            config.agents["beta"]
-                .workspace
-                .access
-                .contains_key(&zeroclaw_config::multi_agent::AgentAlias::new("beta"))
-        );
-        assert_eq!(
-            config.agents["reviewer"].delegates,
-            vec![zeroclaw_config::schema::DelegateTargetConfig::bounded(
-                "beta"
-            )]
-        );
-        assert_eq!(
-            config.agents["reviewer"].workspace.read_memory_from,
-            vec![zeroclaw_config::multi_agent::MemoryGrant::Agent(
-                zeroclaw_config::multi_agent::AgentAlias::new("beta")
-            )]
-        );
-        assert_eq!(
-            config.peer_groups["crew"].agents,
-            vec![zeroclaw_config::multi_agent::AgentAlias::new("beta")]
-        );
-
-        let written = std::fs::read_to_string(&config.config_path).unwrap();
-        assert!(written.contains("[agents.beta]"), "{written}");
-        assert!(!written.contains("[agents.alpha]"), "{written}");
-        assert!(written.contains("agent = \"beta\""), "{written}");
-        assert!(written.contains("default_agent = \"beta\""), "{written}");
-    }
-
-    #[tokio::test]
-    async fn config_map_key_rename_resumes_committed_agent_rename_side_effects() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = make_agent_rename_test_config(&tmp);
-        let old_workspace = config.agent_workspace_dir("alpha");
-        std::fs::create_dir_all(&old_workspace).unwrap();
-        std::fs::write(old_workspace.join("marker.txt"), "lagged workspace").unwrap();
-
-        zeroclaw_config::alias_refs::rename_with_cascade(
-            &mut config,
-            &zeroclaw_config::alias_refs::AliasKind::Agent,
-            "alpha",
-            "beta",
-        )
-        .expect("seed config already committed to beta");
-        let new_workspace = config.agent_workspace_dir("beta");
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let result = dispatcher
-            .handle_config_map_key_rename(&json!({
-                "path": "agents",
-                "from": "alpha",
-                "to": "beta"
-            }))
-            .await
-            .expect("re-issued rename must converge lagging side effects");
-
-        assert_eq!(result["renamed"], true);
-        assert_eq!(result["from"], "alpha");
-        assert_eq!(result["to"], "beta");
-        assert_eq!(result["rewritten"], 0);
-        assert!(
-            !old_workspace.exists(),
-            "old workspace should be moved on resume"
-        );
-        assert!(
-            new_workspace.join("marker.txt").exists(),
-            "workspace residue should converge onto the renamed alias"
-        );
-    }
-
-    #[test]
-    fn config_alias_rename_future_is_small_enough_for_rpc_task_stack() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_agent_rename_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let params = json!({
-            "path": "agents",
-            "from": "alpha",
-            "to": "beta"
-        });
-        let future = dispatcher.handle_config_map_key_rename(&params);
-        let future_size = std::mem::size_of_val(&future);
-        drop(future);
-
-        assert!(
-            future_size < 16 * 1024,
-            "agent alias rename future is {future_size} bytes; keep large config snapshots \
-             out of the RPC task stack"
-        );
-    }
-
-    #[tokio::test]
-    async fn config_map_key_rename_refuses_active_agent_sessions() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": "live-agent-session"
-            }))
-            .await
-            .expect("session/new should succeed");
-        assert_eq!(sessions.count_by_agent().await.get("test-agent"), Some(&1));
-
-        let err = dispatcher
-            .handle_config_map_key_rename(&json!({
-                "path": "agents",
-                "from": "test-agent",
-                "to": "renamed-agent"
-            }))
-            .await
-            .expect_err("agent rename must refuse active sessions");
-
-        assert_eq!(err.code, INVALID_PARAMS);
-        assert!(
-            err.message.contains("active RPC session"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
     #[test]
     fn agent_rename_cascades_profile_selectors_into_the_live_resolver() {
         use zeroclaw_api::grants::{Resource, Verb};
@@ -34243,7 +32350,12 @@ mod tests {
             let mut config = roster_config_in(&tmp, 4242);
             config.agents.insert(
                 "alpha".into(),
-                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled: true,
+                    model_provider: "dummy".into(),
+                    risk_profile: "fixture".into(),
+                    ..zeroclaw_config::schema::AliasedAgentConfig::default()
+                },
             );
             let reader = config
                 .permission_profiles
@@ -34326,8 +32438,24 @@ mod tests {
         use zeroclaw_config::schema::PermissionProfileConfig;
 
         let mut config = roster_config_in(tmp, 4243);
-        config.agents.insert("alpha".into(), Default::default());
-        config.agents.insert("gamma".into(), Default::default());
+        config.agents.insert(
+            "alpha".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                model_provider: "dummy".into(),
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "gamma".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                model_provider: "dummy".into(),
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
+        );
         let reader = config.permission_profiles.get_mut("reader").unwrap();
         reader.allowed_agents = vec![if referenced { "alpha" } else { "*" }.into()];
         reader
@@ -34562,38 +32690,6 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn acp_session_new_writes_to_acp_store_only() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-routing-001";
-        let params = json!({
-            "agent_alias": "test-agent",
-            "exclude_memory": true,
-            "chat_mode": "acp",
-            "session_id": sid,
-        });
-
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("session/new should succeed");
-
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "ACP session must be persisted to acp_session_store"
-        );
-
-        assert!(
-            chat_backend.load(&format!("rpc_{sid}")).is_empty(),
-            "ACP session must NOT touch chat session_backend"
-        );
-    }
-
     #[test]
     fn conversation_message_entries_projects_typed_tool_exchange() {
         use zeroclaw_api::model_provider::{ChatMessage, ToolCall, ToolResultMessage};
@@ -34620,16 +32716,25 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "call-2".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "call-1".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
@@ -34691,11 +32796,17 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "duplicate".into(),
                     content: "first result".into(),
                     tool_name: "first".into(),
                 },
                 ToolResultMessage {
+                    attachments: Vec::new(),
+                    success: None,
+
                     tool_call_id: "duplicate".into(),
                     content: "second result".into(),
                     tool_name: "second".into(),
@@ -34727,6 +32838,9 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
+                success: None,
+
                 tool_call_id: "old-call".into(),
                 content: "/tmp".into(),
                 tool_name: "shell".into(),
@@ -34768,2823 +32882,6 @@ mod tests {
             entry.tool_call_id.as_deref() == Some("old-call")
                 && entry.tool_output.as_deref() == Some("/tmp")
         }));
-    }
-
-    #[tokio::test]
-    async fn session_messages_falls_back_to_acp_store_for_acp_sessions() {
-        use serde_json::from_value;
-        use zeroclaw_providers::{ToolCall, ToolResultMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-resume-7799";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("live ACP session/new should succeed");
-        chat_backend
-            .append(sid, &ChatMessage::assistant("stale backend collision"))
-            .expect("seed colliding unified backend row");
-        acp_store
-            .append_turn(
-                sid,
-                &[
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: "hello from prior turn".into(),
-                    }),
-                    ConversationMessage::AssistantToolCalls {
-                        text: Some("let me check the logs".into()),
-                        tool_calls: vec![ToolCall {
-                            id: "tc-1".into(),
-                            name: "shell".into(),
-                            arguments: r#"{"command":"tail log"}"#.into(),
-                            extra_content: None,
-                        }],
-                        reasoning_content: None,
-                    },
-                    ConversationMessage::ToolResults(vec![ToolResultMessage {
-                        tool_call_id: "tc-1".into(),
-                        content: "log contents".into(),
-                        tool_name: String::new(),
-                    }]),
-                    ConversationMessage::AssistantToolCalls {
-                        text: None,
-                        tool_calls: vec![ToolCall {
-                            id: "tc-2".into(),
-                            name: "shell".into(),
-                            arguments: r#"{"command":"grep err"}"#.into(),
-                            extra_content: None,
-                        }],
-                        reasoning_content: None,
-                    },
-                    ConversationMessage::ToolResults(vec![ToolResultMessage {
-                        tool_call_id: "tc-2".into(),
-                        content: "no errors".into(),
-                        tool_name: String::new(),
-                    }]),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "assistant".into(),
-                        content: "ack from prior turn".into(),
-                    }),
-                ],
-            )
-            .expect("append turn");
-
-        let result = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect("session/messages should succeed");
-        let parsed: SessionMessagesResult =
-            from_value(result).expect("SessionMessagesResult shape");
-
-        assert_eq!(parsed.session_id, sid);
-        assert_eq!(
-            parsed.total, 5,
-            "ACP-backed sessions must report their full replayable message count"
-        );
-        assert_eq!(
-            parsed.messages.len(),
-            5,
-            "ACP-backed sessions must replay their persisted messages, not a blank transcript"
-        );
-        assert_eq!(parsed.messages[0].role, "user");
-        assert_eq!(parsed.messages[0].content, "hello from prior turn");
-        assert_eq!(parsed.messages[1].role, "assistant");
-        assert_eq!(
-            parsed.messages[1].content, "let me check the logs",
-            "assistant narration on an AssistantToolCalls row must be preserved \
-             when flattening for session/messages — the agent stores it ONLY \
-             on that row, so dropping it would lose visible turns from the \
-             replayed transcript"
-        );
-        assert_eq!(parsed.messages[2].kind, MessageEntryKind::ToolCall);
-        assert_eq!(parsed.messages[2].tool_call_id.as_deref(), Some("tc-1"));
-        assert_eq!(
-            parsed.messages[2].tool_output.as_deref(),
-            Some("log contents")
-        );
-        assert_eq!(parsed.messages[3].kind, MessageEntryKind::ToolCall);
-        assert_eq!(parsed.messages[3].tool_call_id.as_deref(), Some("tc-2"));
-        assert_eq!(parsed.messages[3].tool_output.as_deref(), Some("no errors"));
-        assert_eq!(parsed.messages[4].role, "assistant");
-        assert_eq!(parsed.messages[4].content, "ack from prior turn");
-        assert!(
-            parsed
-                .messages
-                .iter()
-                .all(|entry| !entry.content.contains("stale backend collision")),
-            "a colliding generic backend row must not override canonical ACP history"
-        );
-        let page = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "limit": 2,
-                "before_index": 3
-            }))
-            .await
-            .expect("paginated session/messages should succeed");
-        let page: SessionMessagesResult = from_value(page).expect("paginated result shape");
-        assert_eq!(page.total, 5);
-        assert_eq!(page.start, 1);
-        assert_eq!(page.messages.len(), 2);
-        assert_eq!(page.messages[0].content, "let me check the logs");
-        assert_eq!(page.messages[1].tool_call_id.as_deref(), Some("tc-1"));
-    }
-
-    #[tokio::test]
-    async fn live_acp_session_messages_never_fall_back_after_durable_deletion() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "live-acp-deleted-row";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .unwrap();
-        for key in [sid.to_string(), format!("rpc_{sid}"), format!("gw_{sid}")] {
-            chat_backend
-                .append(&key, &ChatMessage::assistant("unrelated Chat history"))
-                .unwrap();
-        }
-        // Hold deletion's admission guard and reproduce its durable-delete /
-        // live-removal window without timing-dependent task scheduling.
-        let _removal_guard = sessions.session_queue.acquire(sid).await.unwrap();
-        acp_store.delete_session(sid).unwrap();
-        assert_eq!(sessions.chat_mode(sid).await, Some(ChatMode::Acp));
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            dispatcher.handle_session_messages_for_test(&json!({ "session_id": sid })),
-        )
-        .await
-        .expect("live history reads must not wait for removal")
-        .unwrap();
-        assert_eq!(result["total"], json!(0));
-        assert_eq!(result["messages"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn live_chat_session_messages_prefer_chat_over_retained_acp_row() {
-        use serde_json::from_value;
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "live-chat-acp-collision";
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": sid,
-            }))
-            .await
-            .expect("Chat session/new should succeed");
-        chat_backend
-            .append(
-                &format!("rpc_{sid}"),
-                &ChatMessage::assistant("canonical Chat history"),
-            )
-            .unwrap();
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[ConversationMessage::Chat(ChatMessage::assistant(
-                    "stale ACP history",
-                ))],
-            )
-            .unwrap();
-
-        assert_eq!(
-            sessions.chat_mode(sid).await,
-            Some(crate::rpc::types::ChatMode::Chat)
-        );
-        let result = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect("live Chat session/messages should succeed");
-        let parsed: SessionMessagesResult = from_value(result).unwrap();
-
-        assert_eq!(parsed.total, 1);
-        assert_eq!(parsed.messages[0].content, "canonical Chat history");
-    }
-
-    async fn assert_live_session_messages_rejects_replacement(
-        initial_mode: crate::rpc::types::ChatMode,
-        replacement_mode: crate::rpc::types::ChatMode,
-        sid: &'static str,
-    ) {
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let mut initial_params = json!({
-            "agent_alias": "test-agent",
-            "session_id": sid,
-        });
-        if matches!(&initial_mode, crate::rpc::types::ChatMode::Acp) {
-            initial_params["chat_mode"] = json!("acp");
-        }
-        dispatcher
-            .handle_session_new_for_test(&initial_params)
-            .await
-            .expect("initial session/new should succeed");
-        match &initial_mode {
-            crate::rpc::types::ChatMode::Chat => chat_backend
-                .append(
-                    &format!("rpc_{sid}"),
-                    &ChatMessage::assistant("stale Chat history"),
-                )
-                .unwrap(),
-            crate::rpc::types::ChatMode::Acp => acp_store
-                .append_turn(
-                    sid,
-                    &[ConversationMessage::Chat(ChatMessage::assistant(
-                        "stale ACP history",
-                    ))],
-                )
-                .unwrap(),
-        }
-
-        let (entered, release, _done) = sessions.set_test_gated_op_pause();
-        let messages_handle = dispatcher.spawn_handle();
-        let messages_task = zeroclaw_spawn::spawn!(async move {
-            messages_handle
-                .handle_session_messages_for_test(&json!({ "session_id": sid }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
-            .await
-            .expect("session/messages should pause after loading the initial history");
-
-        dispatcher
-            .handle_session_close(&json!({ "session_id": sid }))
-            .await
-            .expect("initial session/close should succeed");
-        let mut replacement_params = json!({
-            "agent_alias": "test-agent",
-            "session_id": sid,
-        });
-        if matches!(&replacement_mode, crate::rpc::types::ChatMode::Acp) {
-            replacement_params["chat_mode"] = json!("acp");
-        }
-        dispatcher
-            .handle_session_new_for_test(&replacement_params)
-            .await
-            .expect("same-ID replacement session/new should succeed");
-
-        release.notify_one();
-        let error = messages_task
-            .await
-            .expect("session/messages task must not panic")
-            .expect_err("session/messages must reject history from a replaced owner");
-        sessions.clear_test_gated_op_pause();
-
-        assert_eq!(error.code, SESSION_NOT_FOUND);
-        assert!(error.message.contains("replaced while reading messages"));
-        assert_eq!(sessions.chat_mode(sid).await, Some(replacement_mode));
-    }
-
-    #[tokio::test]
-    async fn live_chat_session_messages_rejects_acp_replacement_before_return() {
-        assert_live_session_messages_rejects_replacement(
-            crate::rpc::types::ChatMode::Chat,
-            crate::rpc::types::ChatMode::Acp,
-            "live-chat-replaced-by-acp",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn live_acp_session_messages_rejects_chat_replacement_before_return() {
-        assert_live_session_messages_rejects_replacement(
-            crate::rpc::types::ChatMode::Acp,
-            crate::rpc::types::ChatMode::Chat,
-            "live-acp-replaced-by-chat",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn live_chat_session_messages_rejects_same_mode_replacement_before_return() {
-        assert_live_session_messages_rejects_replacement(
-            crate::rpc::types::ChatMode::Chat,
-            crate::rpc::types::ChatMode::Chat,
-            "live-chat-replaced-by-chat",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn reaped_chat_acp_collision_fails_closed_without_consuming_acp_checkpoint() {
-        use rusqlite::{Connection, params};
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "reaped-chat-acp-collision";
-
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": sid,
-            }))
-            .await
-            .expect("Chat session/new should succeed");
-        chat_backend
-            .append(
-                &format!("rpc_{sid}"),
-                &ChatMessage::assistant("canonical Chat history"),
-            )
-            .unwrap();
-        assert!(sessions.remove(sid).await, "simulate a reaped Chat owner");
-
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        let acp_history = ConversationMessage::Chat(ChatMessage::assistant("ACP history"));
-        acp_store
-            .append_turn(sid, std::slice::from_ref(&acp_history))
-            .unwrap();
-        let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-        acp_store
-            .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-            .unwrap();
-
-        let checkpoint_snapshot = || {
-            let conn = Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-            conn.query_row(
-                "SELECT c.turn_id, e.payload
-                 FROM acp_turn_checkpoints c
-                 JOIN acp_sessions s ON s.id = c.session_id
-                 JOIN acp_turn_checkpoint_events e ON e.session_id = c.session_id
-                 WHERE s.session_uuid = ?1
-                 ORDER BY e.id ASC
-                 LIMIT 1",
-                params![sid],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap()
-        };
-        let transcript_before = acp_store.load_session(sid).unwrap().unwrap().messages;
-        let checkpoint_before = checkpoint_snapshot();
-
-        let error = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect_err("reaped Chat/ACP collisions must fail closed");
-        assert_eq!(error.code, INVALID_PARAMS);
-        assert!(error.message.contains("matches both ACP and Chat"));
-
-        let transcript_after = acp_store.load_session(sid).unwrap().unwrap().messages;
-        assert_eq!(
-            serde_json::to_value(transcript_after).unwrap(),
-            serde_json::to_value(transcript_before).unwrap(),
-            "collision rejection must not mutate ACP transcript"
-        );
-        assert_eq!(
-            checkpoint_snapshot(),
-            checkpoint_before,
-            "collision rejection must not consume the pending ACP checkpoint"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_messages_rejects_queued_chat_replacement_before_reaped_acp_read() {
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "queued-chat-owner-race";
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[ConversationMessage::Chat(ChatMessage::assistant(
-                    "stale ACP history",
-                ))],
-            )
-            .unwrap();
-        let queue_guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let chat_handle = dispatcher.spawn_handle();
-        let chat_task = zeroclaw_spawn::spawn!(async move {
-            chat_handle
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "session_id": sid,
-                }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while sessions.session_queue.queue_depth(sid).await < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("queued Chat owner should register before the read");
-
-        let messages_handle = dispatcher.spawn_handle();
-        let messages_task = zeroclaw_spawn::spawn!(async move {
-            messages_handle
-                .handle_session_messages_for_test(&json!({ "session_id": sid }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while sessions.session_queue.queue_depth(sid).await < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("reaped read should queue behind the pending Chat owner");
-
-        // Keep the reader's initial owner lookup unambiguous. The queued
-        // Chat replacement then installs the second durable domain before
-        // either operation is admitted, exercising the post-wait recheck.
-        chat_backend
-            .append(
-                &format!("rpc_{sid}"),
-                &ChatMessage::assistant("queued Chat history"),
-            )
-            .unwrap();
-        drop(queue_guard);
-        chat_task.await.unwrap().expect("queued Chat session/new");
-        let error = messages_task
-            .await
-            .unwrap()
-            .expect_err("a queued read must not adopt the new Chat incarnation");
-        assert_eq!(error.code, SESSION_NOT_FOUND);
-        assert_eq!(error.message, "Session changed while queued");
-        assert_eq!(sessions.chat_mode(sid).await, Some(ChatMode::Chat));
-    }
-
-    #[tokio::test]
-    async fn session_messages_keeps_plain_backend_projection() {
-        use serde_json::from_value;
-        use zeroclaw_api::model_provider::ChatMessage;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        chat_backend
-            .append("rpc-plain", &ChatMessage::user("hello"))
-            .unwrap();
-        chat_backend
-            .append("rpc-plain", &ChatMessage::assistant("world"))
-            .unwrap();
-
-        let result = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": "rpc-plain" }))
-            .await
-            .expect("plain session/messages should succeed");
-        let parsed: SessionMessagesResult = from_value(result).unwrap();
-        assert_eq!(parsed.total, 2);
-        assert!(parsed.messages.iter().all(|entry| {
-            entry.kind == MessageEntryKind::Message
-                && entry.tool_call_id.is_none()
-                && entry.tool_output.is_none()
-        }));
-    }
-
-    #[tokio::test]
-    async fn cursor_session_messages_returns_bounded_snapshot_pages() {
-        use serde_json::from_value;
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-cursor-page";
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        for text in ["one", "two", "three"] {
-            acp_store
-                .append_turn(
-                    sid,
-                    &[ConversationMessage::Chat(ChatMessage::assistant(text))],
-                )
-                .unwrap();
-        }
-
-        let first = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "limit": 2,
-                "cursor": null
-            }))
-            .await
-            .unwrap();
-        assert!(first.get("total").is_none());
-        assert!(first.get("start").is_none());
-        let first: SessionMessagesResult = from_value(first).unwrap();
-        assert_eq!(first.messages.len(), 2);
-        assert_eq!(first.total, 0, "cursor mode omits exact totals");
-        assert_eq!(first.messages[0].content, "two");
-        assert_eq!(first.messages[1].content, "three");
-        assert!(first.has_older == Some(true));
-
-        let second = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "limit": 2,
-                "cursor": first.next_cursor
-            }))
-            .await
-            .unwrap();
-        let second: SessionMessagesResult = from_value(second).unwrap();
-        assert_eq!(second.messages.len(), 1);
-        assert_eq!(second.messages[0].content, "one");
-        assert_eq!(second.has_older, Some(false));
-    }
-
-    #[tokio::test]
-    async fn cursor_pages_equal_legacy_projection_for_valid_tool_groups() {
-        use serde_json::from_value;
-        use zeroclaw_api::model_provider::{
-            ChatMessage, ConversationMessage, ToolCall, ToolResultMessage,
-        };
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-cursor-equivalence";
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[
-                    ConversationMessage::Chat(ChatMessage::user("question")),
-                    ConversationMessage::AssistantToolCalls {
-                        text: Some("narrating".into()),
-                        tool_calls: vec![
-                            ToolCall {
-                                id: "duplicate".into(),
-                                name: "first".into(),
-                                arguments: "{}".into(),
-                                extra_content: None,
-                            },
-                            ToolCall {
-                                id: "duplicate".into(),
-                                name: "second".into(),
-                                arguments: "{}".into(),
-                                extra_content: None,
-                            },
-                        ],
-                        reasoning_content: Some("private reasoning".into()),
-                    },
-                    ConversationMessage::ToolResults(vec![
-                        ToolResultMessage {
-                            tool_call_id: "duplicate".into(),
-                            content: "first result".into(),
-                            tool_name: "first".into(),
-                        },
-                        ToolResultMessage {
-                            tool_call_id: "orphan".into(),
-                            content: "orphan result".into(),
-                            tool_name: "shell".into(),
-                        },
-                        ToolResultMessage {
-                            tool_call_id: "duplicate".into(),
-                            content: "second result".into(),
-                            tool_name: "second".into(),
-                        },
-                    ]),
-                ],
-            )
-            .unwrap();
-
-        let durable = acp_store.load_session(sid).unwrap().unwrap().messages;
-        let expected = serde_json::to_value(conversation_message_entries(&durable)).unwrap();
-        let mut pages = Vec::new();
-        let mut cursor = serde_json::Value::Null;
-        loop {
-            let result = dispatcher
-                .handle_session_messages_for_test(&json!({
-                    "session_id": sid,
-                    "limit": 2,
-                    "cursor": cursor,
-                }))
-                .await
-                .unwrap();
-            let parsed: SessionMessagesResult = from_value(result).unwrap();
-            let has_older = parsed.has_older;
-            let next_cursor = parsed.next_cursor;
-            pages.push(parsed.messages);
-            if has_older != Some(true) {
-                break;
-            }
-            cursor = json!(next_cursor.expect("older page cursor"));
-        }
-        let actual_entries = pages.into_iter().rev().flatten().collect::<Vec<_>>();
-        assert_eq!(serde_json::to_value(actual_entries).unwrap(), expected);
-    }
-
-    #[tokio::test]
-    async fn cursor_session_messages_rejects_mixed_or_generic_requests() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        acp_store
-            .create_session("rpc-cursor", "test-agent", "/tmp/ws", None)
-            .unwrap();
-        chat_backend
-            .append(
-                "rpc-generic",
-                &zeroclaw_api::model_provider::ChatMessage::user("old"),
-            )
-            .unwrap();
-
-        let mixed = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": "rpc-generic",
-                "before_index": 1,
-                "cursor": null
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(mixed.code, INVALID_PARAMS);
-
-        let generic = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": "rpc-generic",
-                "cursor": null
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(generic.code, INVALID_PARAMS);
-
-        for cursor in ["acp1.zz", "acp1.7b7d"] {
-            let invalid = dispatcher
-                .handle_session_messages_for_test(&json!({
-                    "session_id": "rpc-cursor",
-                    "cursor": cursor
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(invalid.code, INVALID_PARAMS, "cursor {cursor}");
-        }
-    }
-
-    #[tokio::test]
-    async fn session_messages_does_not_mask_malformed_acp_history_with_backend_fallback() {
-        use rusqlite::{Connection, params};
-        use zeroclaw_api::model_provider::{ConversationMessage, ToolCall};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-malformed-history";
-
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/ws", None)
-            .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[ConversationMessage::AssistantToolCalls {
-                    text: Some("checking".into()),
-                    tool_calls: vec![ToolCall {
-                        id: "bad-call".into(),
-                        name: "shell".into(),
-                        arguments: r#"{"command":"pwd"}"#.into(),
-                        extra_content: None,
-                    }],
-                    reasoning_content: None,
-                }],
-            )
-            .unwrap();
-        let conn = Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-        conn.execute(
-            "UPDATE acp_tool_calls SET event_kind = 'malformed' WHERE tool_call_id = ?1",
-            params!["bad-call"],
-        )
-        .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[ConversationMessage::Chat(ChatMessage::assistant("newest"))],
-            )
-            .unwrap();
-
-        let error = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect_err("malformed ACP history must fail closed");
-        assert_eq!(error.code, INTERNAL_ERROR);
-        assert!(
-            error
-                .message
-                .contains("Failed to validate ACP interaction surface")
-        );
-        let page = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "cursor": null,
-                "limit": 1,
-            }))
-            .await
-            .expect("cursor read must not hydrate malformed older history");
-        assert_eq!(page["messages"][0]["content"], "newest");
-    }
-
-    #[tokio::test]
-    async fn live_acp_messages_do_not_wait_for_turn_queue_or_promote_checkpoint() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-live-messages";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .unwrap();
-        acp_store
-            .begin_turn_checkpoint(
-                sid,
-                "active-turn",
-                &[ConversationMessage::Chat(ChatMessage::user("in flight"))],
-            )
-            .unwrap();
-        let _turn_guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            dispatcher.handle_session_messages(&json!({ "session_id": sid })),
-        )
-        .await
-        .expect("reading persisted history must not wait for the active turn")
-        .unwrap();
-        assert_eq!(result["total"], json!(0));
-        assert!(
-            acp_store
-                .load_session(sid)
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty()
-        );
-        assert!(
-            acp_store
-                .recover_turn_checkpoint(sid, "test marker")
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn inflight_acp_reattach_leaves_pending_checkpoint_for_later_recovery() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-live-checkpoint-001";
-        let params = json!({
-            "agent_alias": "test-agent",
-            "exclude_memory": true,
-            "chat_mode": "acp",
-            "session_id": sid,
-        });
-
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("initial session/new should succeed");
-        let live_agent = sessions
-            .get_agent(sid)
-            .await
-            .expect("initial session owner must be live");
-        let token = tokio_util::sync::CancellationToken::new();
-        let generation = sessions.register_cancel_token(sid, token.clone());
-        acp_store
-            .begin_turn_checkpoint(
-                sid,
-                "turn-live",
-                &[ConversationMessage::Chat(ChatMessage::user("question"))],
-            )
-            .unwrap();
-        acp_store
-            .append_turn_checkpoint(
-                sid,
-                "turn-live",
-                &[ConversationMessage::Chat(ChatMessage::assistant(
-                    "partial answer",
-                ))],
-            )
-            .unwrap();
-
-        let resumed = dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("an inflight ACP owner should permit same-mode reattachment");
-        assert_eq!(resumed["session_id"], sid);
-        assert!(sessions.has_inflight_turn(sid));
-        assert!(!token.is_cancelled());
-        let still_live = sessions
-            .get_agent(sid)
-            .await
-            .expect("reattachment must preserve the live owner");
-        assert!(Arc::ptr_eq(&live_agent, &still_live));
-        assert!(
-            acp_store
-                .load_session(sid)
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty(),
-            "an inflight turn must prevent checkpoint promotion"
-        );
-
-        sessions.remove_cancel_token(sid, generation);
-        assert!(sessions.remove(sid).await);
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("an absent owner must recover and republish the ACP session");
-
-        let restored = acp_store.load_session(sid).unwrap().unwrap();
-        assert!(restored.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "assistant" && chat.content == "partial answer"
-        )));
-        assert!(restored.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "system"
-                    && chat.content
-                        == crate::i18n::get_required_cli_string("turn-stream-interrupted")
-        )));
-    }
-
-    #[tokio::test]
-    async fn session_new_reattaches_inflight_acp_without_cancelling_owner() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-inflight-resume-001";
-        let params = json!({
-            "agent_alias": "test-agent",
-            "exclude_memory": true,
-            "chat_mode": "acp",
-            "session_id": sid,
-        });
-
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("initial session/new should succeed");
-        let live_agent = sessions
-            .get_agent(sid)
-            .await
-            .expect("initial session owner must be live");
-        let token = tokio_util::sync::CancellationToken::new();
-        let generation = sessions.register_cancel_token(sid, token.clone());
-
-        let resumed = dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("an inflight ACP owner should permit same-mode reattachment");
-        assert_eq!(resumed["session_id"], sid);
-        assert!(sessions.has_inflight_turn(sid));
-        assert!(!token.is_cancelled());
-        let still_live = sessions
-            .get_agent(sid)
-            .await
-            .expect("reattachment must preserve the live owner");
-        assert!(Arc::ptr_eq(&live_agent, &still_live));
-        sessions.remove_cancel_token(sid, generation);
-    }
-
-    #[tokio::test]
-    async fn reaped_acp_session_rehydrates_to_working_instead_of_failing() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-reaped-001";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should succeed");
-
-        assert!(
-            sessions.get_agent(sid).await.is_some(),
-            "freshly created session must be live in memory"
-        );
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "durable row must exist for the rehydrate source"
-        );
-
-        // Simulate the reaper tearing the in-memory session down while the
-        // durable row survives.
-        assert!(
-            sessions.remove(sid).await,
-            "reap must remove the in-memory session"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "post-reap the session must be absent from memory"
-        );
-
-        let recovered = dispatcher
-            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
-            .await
-            .expect("an operator's rehydration is never refused");
-        assert!(
-            recovered.is_some(),
-            "a reaped session with a live durable row must rehydrate to a \
-             working agent, not fail; failing here is the irrecoverable hang"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_some(),
-            "after rehydrate the session must be live in memory again so the \
-             next prompt lands on a working session"
-        );
-    }
-
-    #[tokio::test]
-    async fn fresh_session_construction_serializes_route_change_and_uses_committed_model() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        use zeroclaw_config::schema::WireApi;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{"message": {"role": "assistant", "content": "remembered"}}]
-            })))
-            .mount(&server)
-            .await;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = make_acp_test_config(&tmp);
-        let provider = config
-            .providers
-            .models
-            .ensure("openai", "test-provider")
-            .unwrap();
-        provider.uri = Some(server.uri());
-        provider.wire_api = Some(WireApi::ChatCompletions);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
-        let dispatcher = Arc::new(dispatcher);
-        let sid = "construction-race";
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *sessions.test_construction_publication_pause.lock().unwrap() =
-            Some((entered.clone(), release.clone()));
-
-        let session_dispatcher = Arc::clone(&dispatcher);
-        let session_new = zeroclaw_spawn::spawn!(async move {
-            session_dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "session_id": sid,
-                    "chat_mode": "acp"
-                }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-
-        let config_dispatcher = Arc::clone(&dispatcher);
-        let config_set = zeroclaw_spawn::spawn!(async move {
-            config_dispatcher
-                .handle_config_set(&json!({
-                    "prop": "providers.models.openai.test-provider.model",
-                    "value": "committed-model"
-                }))
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !config_set.is_finished(),
-            "config/set must wait while session/new holds the construction generation"
-        );
-
-        release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(5), session_new)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("session/new must publish successfully");
-        assert!(sessions.get_agent(sid).await.is_some());
-        tokio::time::timeout(std::time::Duration::from_secs(5), config_set)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("config/set must refresh the published session");
-
-        dispatcher
-            .handle_session_prompt(&json!({
-                "session_id": sid,
-                "prompt": "what color?"
-            }))
-            .await
-            .unwrap();
-        let requests = server.received_requests().await.unwrap();
-        let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
-        assert_eq!(body["model"], "committed-model");
-    }
-
-    #[tokio::test]
-    async fn cancelled_reaped_acp_restore_retains_history_for_next_prompt() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-        use zeroclaw_config::schema::WireApi;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{"message": {"role": "assistant", "content": "remembered"}}]
-            })))
-            .mount(&server)
-            .await;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = make_acp_test_config(&tmp);
-        let provider = config
-            .providers
-            .models
-            .ensure("openai", "test-provider")
-            .unwrap();
-        provider.wire_api = Some(WireApi::ChatCompletions);
-        provider.uri = Some(server.uri());
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-cancel-after-publication";
-        acp_store
-            .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
-            .unwrap();
-        acp_store
-            .append_turn(
-                sid,
-                &[
-                    ConversationMessage::Chat(ChatMessage::user("remember the blue door")),
-                    ConversationMessage::Chat(ChatMessage::assistant("the door is blue")),
-                ],
-            )
-            .unwrap();
-        let plan = vec![zeroclaw_api::plan::PlanEntry {
-            content: "Remember the door".into(),
-            status: zeroclaw_api::plan::PlanStatus::InProgress,
-            priority: zeroclaw_api::plan::PlanPriority::High,
-            active_form: None,
-        }];
-        acp_store.set_plan(sid, &plan).unwrap();
-        let published = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *sessions.test_rehydration_published_pause.lock().unwrap() =
-            Some((published.clone(), release.clone()));
-        let prompt_handle = dispatcher.spawn_handle();
-        let prompt = zeroclaw_spawn::spawn!(async move {
-            prompt_handle
-                .handle_session_prompt(&json!({"session_id": sid, "prompt": "interrupted"}))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), published.notified())
-            .await
-            .expect("restoration reaches its first post-publication await");
-        dispatcher.connection_cancel.cancel();
-        release.notify_one();
-        let error = tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect_err("the closed connection must refuse prompt admission");
-        assert_eq!(error.code, SESSION_BUSY);
-        let original = sessions
-            .get_agent(sid)
-            .await
-            .expect("local disconnect retains session");
-        assert_eq!(
-            sessions.get_plan(sid).await.as_deref(),
-            Some(plan.as_slice())
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let reconnected =
-            RpcDispatcher::new(Arc::clone(&dispatcher.ctx), tx, "reconnected-local".into());
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            reconnected.handle_session_prompt(&json!({"session_id": sid, "prompt": "what color?"})),
-        )
-        .await
-        .expect("next prompt completes")
-        .expect("next prompt succeeds");
-        assert!(Arc::ptr_eq(
-            &original,
-            &sessions.get_agent(sid).await.unwrap()
-        ));
-        assert_eq!(
-            sessions.get_plan(sid).await.as_deref(),
-            Some(plan.as_slice())
-        );
-        let requests = server.received_requests().await.unwrap();
-        let body: Value =
-            serde_json::from_slice(&requests.last().expect("provider request").body).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let conversation: Vec<_> = messages
-            .iter()
-            .filter(|message| message["role"] != "system")
-            .map(|message| {
-                (
-                    message["role"].as_str().unwrap(),
-                    message["content"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(conversation.len(), 3);
-        assert_eq!(
-            &conversation[..2],
-            &[
-                ("user", "remember the blue door"),
-                ("assistant", "the door is blue"),
-            ]
-        );
-        assert_eq!(conversation[2].0, "user");
-        let (_, prompt) = conversation[2]
-            .1
-            .strip_prefix("[CURRENT DATE & TIME: ")
-            .and_then(|content| content.split_once("]\n\n"))
-            .expect("new prompt has the runtime timestamp envelope");
-        assert_eq!(prompt, "what color?");
-    }
-
-    #[tokio::test]
-    async fn reaped_acp_session_restores_and_replays_durable_plan() {
-        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let chat_backend =
-            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap());
-        let acp_store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap());
-        let ctx = RpcContext::for_persistence_tests(
-            config,
-            Arc::clone(&sessions),
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
-            Some(Arc::clone(&acp_store)),
-        );
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-plan-replay".into());
-        dispatcher.set_authenticated_for_test();
-
-        let sid = "acp-reaped-plan";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should succeed");
-        let plan = vec![PlanEntry {
-            content: "Resume durable work".to_string(),
-            status: PlanStatus::InProgress,
-            priority: PlanPriority::High,
-            active_form: Some("Resuming durable work".to_string()),
-        }];
-        acp_store.set_plan(sid, &plan).unwrap();
-        assert!(sessions.remove(sid).await);
-
-        let _guard = sessions.session_queue.acquire(sid).await.unwrap();
-        assert!(
-            dispatcher
-                .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
-                .await
-                .expect("an operator's rehydration is never refused")
-                .is_some()
-        );
-        assert_eq!(sessions.get_plan(sid).await.unwrap(), plan);
-
-        let raw = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .expect("plan replay notification should arrive")
-            .expect("RPC writer should remain open");
-        let notification: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(notification["params"]["type"], "plan");
-        assert_eq!(notification["params"]["session_id"], sid);
-        assert_eq!(
-            notification["params"]["entries"][0]["content"],
-            "Resume durable work"
-        );
-    }
-
-    #[tokio::test]
-    async fn rehydrate_rejects_unsupported_surface_without_promoting_checkpoint() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-rehydrate-unsupported-surface";
-        acp_store
-            .create_session_with_interaction_surface(
-                sid,
-                "test-agent",
-                "/tmp/test-agent",
-                Some("unsupported_surface"),
-                None,
-            )
-            .unwrap();
-        let history = vec![ConversationMessage::Chat(ChatMessage::assistant(
-            "existing history",
-        ))];
-        acp_store.append_turn(sid, &history).unwrap();
-        let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-        acp_store
-            .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-            .unwrap();
-
-        let _guard = sessions.session_queue.acquire(sid).await.unwrap();
-        assert!(
-            dispatcher
-                .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
-                .await
-                .expect("an operator's rehydration is never refused")
-                .is_none(),
-            "unsupported persisted surfaces must not rehydrate"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "rejected rehydration must not install a live successor"
-        );
-        let unchanged = acp_store.load_session(sid).unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(&unchanged.messages).unwrap(),
-            serde_json::to_value(&history).unwrap(),
-            "rejected rehydration must leave existing history unchanged"
-        );
-        assert!(
-            acp_store
-                .recover_turn_checkpoint(sid, "test recovery")
-                .unwrap(),
-            "rejected rehydration must leave the checkpoint recoverable"
-        );
-        let recovered = acp_store.load_session(sid).unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(&recovered.messages[0]).unwrap(),
-            serde_json::to_value(&history[0]).unwrap(),
-            "manual recovery must retain the original history"
-        );
-        assert_eq!(
-            serde_json::to_value(&recovered.messages[history.len()]).unwrap(),
-            serde_json::to_value(&pending).unwrap(),
-            "manual recovery must retain the pending checkpoint content"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_session_messages_leaves_unsupported_surface_checkpoint_pending() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-messages-unsupported-surface";
-        acp_store
-            .create_session_with_interaction_surface(
-                sid,
-                "test-agent",
-                "/tmp/test-agent",
-                Some("unsupported_surface"),
-                None,
-            )
-            .unwrap();
-        let history = ConversationMessage::Chat(ChatMessage::assistant("existing history"));
-        acp_store
-            .append_turn(sid, std::slice::from_ref(&history))
-            .unwrap();
-        let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-        acp_store
-            .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-            .unwrap();
-
-        let result = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect("existing durable history should remain readable");
-        assert_eq!(result["total"], 1);
-        assert_eq!(result["messages"][0]["content"], "existing history");
-        let page = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "cursor": null,
-                "limit": 1,
-            }))
-            .await
-            .expect("cursor read should also leave unsupported recovery pending");
-        assert_eq!(page["messages"][0]["content"], "existing history");
-        assert!(
-            acp_store
-                .recover_turn_checkpoint(sid, "manual recovery")
-                .unwrap(),
-            "unsupported surface reads must leave the checkpoint recoverable"
-        );
-    }
-
-    #[tokio::test]
-    async fn cursor_session_messages_recovers_supported_reaped_checkpoint() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-cursor-recovery";
-        acp_store
-            .create_session_with_interaction_surface(
-                sid,
-                "test-agent",
-                "/tmp/test-agent",
-                Some("zerocode_code"),
-                None,
-            )
-            .unwrap();
-        acp_store
-            .begin_turn_checkpoint(
-                sid,
-                "pending-turn",
-                &[ConversationMessage::Chat(ChatMessage::user(
-                    "pending question",
-                ))],
-            )
-            .unwrap();
-
-        let page = dispatcher
-            .handle_session_messages_for_test(&json!({
-                "session_id": sid,
-                "cursor": null,
-                "limit": 2,
-            }))
-            .await
-            .expect("cursor read should recover the interrupted turn");
-        assert_eq!(page["messages"][0]["content"], "pending question");
-        assert_eq!(page["messages"][1]["role"], "system");
-        assert_eq!(page["messages"][1]["kind"], "message");
-        assert_eq!(
-            page["messages"][1]["content"],
-            crate::i18n::get_required_cli_string("turn-stream-interrupted")
-        );
-        let full = dispatcher
-            .handle_session_messages_for_test(&json!({ "session_id": sid }))
-            .await
-            .expect("full history should retain the same recovered boundary");
-        assert_eq!(page["messages"], full["messages"]);
-        assert!(
-            !acp_store
-                .recover_turn_checkpoint(sid, "must not recover twice")
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn session_delete_acp_removes_durable_history_and_checkpoint() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-delete-durable-history";
-        let params = json!({
-            "agent_alias": "test-agent",
-            "chat_mode": "acp",
-            "session_id": sid,
-        });
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("ACP session/new should succeed");
-        let pending = ConversationMessage::Chat(ChatMessage::user("pending question"));
-        acp_store
-            .begin_turn_checkpoint(sid, "pending-turn", std::slice::from_ref(&pending))
-            .unwrap();
-
-        dispatcher
-            .handle_session_delete(&json!({ "session_id": sid }))
-            .await
-            .expect("ACP session/delete should succeed");
-        assert!(sessions.get_agent(sid).await.is_none());
-        assert!(acp_store.load_session(sid).unwrap().is_none());
-        assert!(
-            !acp_store
-                .recover_turn_checkpoint(sid, "must not recover")
-                .unwrap()
-        );
-
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("same-ID ACP session/new should create a fresh row");
-        assert!(
-            acp_store
-                .load_session(sid)
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty(),
-            "same-ID explicit ACP reuse must begin with empty history"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_delete_acp_storage_failure_preserves_live_session() {
-        use rusqlite::Connection;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-delete-storage-failure";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("ACP session/new should succeed");
-
-        let db = Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-        db.execute("ALTER TABLE acp_sessions RENAME TO acp_sessions_broken", [])
-            .unwrap();
-
-        let error = dispatcher
-            .handle_session_delete(&json!({ "session_id": sid }))
-            .await
-            .expect_err("a broken ACP table must fail session/delete");
-        assert_eq!(error.code, INTERNAL_ERROR);
-        let live = sessions
-            .get_agent(sid)
-            .await
-            .expect("durable deletion failure must preserve the live session");
-        assert!(
-            live.lock()
-                .await
-                .channel_handles()
-                .get_channel("rpc")
-                .is_some(),
-            "durable deletion failure must preserve the RPC channel registration"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_session_delete_preserves_colliding_chat_history() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "delete-live-acp-chat-collision";
-        let chat_key = format!("rpc_{sid}");
-        chat_backend
-            .set_session_agent_alias(&chat_key, "test-agent")
-            .unwrap();
-        chat_backend
-            .append(&chat_key, &ChatMessage::user("retained chat history"))
-            .unwrap();
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("ACP session/new should succeed");
-
-        dispatcher
-            .handle_session_delete(&json!({ "session_id": sid }))
-            .await
-            .expect("live ACP delete should succeed");
-
-        assert!(acp_store.load_session(sid).unwrap().is_none());
-        assert!(chat_backend.session_exists(&chat_key));
-        assert_eq!(
-            chat_backend.load(&chat_key)[0].content,
-            "retained chat history"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_session_delete_rejects_ambiguous_reaped_durable_owner() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "delete-reaped-owner-collision";
-        let chat_key = format!("rpc_{sid}");
-        chat_backend
-            .set_session_agent_alias(&chat_key, "test-agent")
-            .unwrap();
-        chat_backend
-            .append(&chat_key, &ChatMessage::user("retained chat history"))
-            .unwrap();
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/test-agent", None)
-            .unwrap();
-
-        let error = dispatcher
-            .handle_session_delete(&json!({ "session_id": sid }))
-            .await
-            .expect_err("ambiguous reaped delete must fail closed");
-        assert_eq!(error.code, INVALID_PARAMS);
-        assert!(acp_store.load_session(sid).unwrap().is_some());
-        assert!(chat_backend.session_exists(&chat_key));
-    }
-
-    #[tokio::test]
-    async fn acp_session_kill_rejects_ambiguous_reaped_durable_owner() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "kill-reaped-owner-collision";
-        let chat_key = format!("rpc_{sid}");
-        chat_backend
-            .set_session_agent_alias(&chat_key, "test-agent")
-            .unwrap();
-        chat_backend
-            .append(&chat_key, &ChatMessage::user("retained chat history"))
-            .unwrap();
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/test-agent", None)
-            .unwrap();
-
-        let error = dispatcher
-            .handle_session_kill(&json!({ "session_id": sid }))
-            .await
-            .expect_err("ambiguous reaped kill must fail closed");
-        assert_eq!(error.code, INVALID_PARAMS);
-        assert!(!acp_store.is_session_killed(sid).unwrap());
-        assert!(chat_backend.session_exists(&chat_key));
-    }
-
-    #[tokio::test]
-    async fn acp_session_kill_preserves_target_after_owner_disappears() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "kill-live-acp-chat-collision";
-        let chat_key = format!("rpc_{sid}");
-        chat_backend
-            .set_session_agent_alias(&chat_key, "test-agent")
-            .unwrap();
-        chat_backend
-            .append(&chat_key, &ChatMessage::user("retained chat history"))
-            .unwrap();
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("ACP session/new should succeed");
-
-        let guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let kill_handle = dispatcher.spawn_handle();
-        let sid_for_kill = sid.to_string();
-        let kill_task = zeroclaw_spawn::spawn!(async move {
-            kill_handle
-                .handle_session_kill(&json!({ "session_id": sid_for_kill }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if sessions.session_queue.queue_depth(sid).await == 2 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("kill must queue after capturing the live ACP mode");
-
-        assert!(
-            sessions.remove(sid).await,
-            "simulate hard-cancel live removal"
-        );
-        drop(guard);
-        let result = kill_task
-            .await
-            .expect("kill task must not panic")
-            .expect("captured ACP kill should succeed after live removal");
-        assert_eq!(result["killed"], true);
-        assert!(acp_store.is_session_killed(sid).unwrap());
-        assert!(chat_backend.session_exists(&chat_key));
-        assert_eq!(
-            chat_backend.load(&chat_key)[0].content,
-            "retained chat history"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_session_removals_reject_replaced_live_generation() {
-        for method in ["close", "kill", "delete"] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = format!("acp-replaced-before-{method}");
-            dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "acp",
-                    "session_id": sid,
-                }))
-                .await
-                .expect("initial ACP session/new should succeed");
-
-            let original_generation = sessions.get_generation(&sid).await.unwrap();
-            let held = sessions.session_queue.acquire(&sid).await.unwrap();
-            let replacement_handle = dispatcher.spawn_handle();
-            let replacement_sid = sid.clone();
-            let replacement = zeroclaw_spawn::spawn!(async move {
-                replacement_handle
-                    .handle_session_new_for_test(&json!({
-                        "agent_alias": "test-agent",
-                        "chat_mode": "chat",
-                        "session_id": replacement_sid,
-                    }))
-                    .await
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while sessions.session_queue.queue_depth(&sid).await < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("replacement must queue ahead of removal");
-
-            let removal_handle = dispatcher.spawn_handle();
-            let removal_sid = sid.clone();
-            let removal = zeroclaw_spawn::spawn!(async move {
-                match method {
-                    "close" => {
-                        removal_handle
-                            .handle_session_close(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                    "kill" => {
-                        removal_handle
-                            .handle_session_kill(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                    _ => {
-                        removal_handle
-                            .handle_session_delete(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                }
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while sessions.session_queue.queue_depth(&sid).await < 3 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("removal must queue after capturing the ACP generation");
-
-            drop(held);
-            replacement
-                .await
-                .expect("replacement task must not panic")
-                .expect("replacement Chat session/new should succeed");
-            let error = removal
-                .await
-                .expect("removal task must not panic")
-                .expect_err("stale removal must reject a replacement generation");
-            assert_eq!(error.code, SESSION_NOT_FOUND);
-            assert_ne!(
-                sessions.get_generation(&sid).await,
-                Some(original_generation),
-                "replacement must install a distinct generation"
-            );
-            assert_eq!(sessions.chat_mode(&sid).await, Some(ChatMode::Chat));
-            assert!(
-                acp_store.load_session(&sid).unwrap().is_some(),
-                "stale {method} must preserve the original ACP durable row"
-            );
-            assert!(
-                !acp_store.is_session_killed(&sid).unwrap(),
-                "stale {method} must not tombstone the original ACP durable row"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn generation_scoped_admin_removal_does_not_cancel_successor_prompt() {
-        for method in ["kill", "delete"] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = format!("acp-replaced-before-{method}-signal");
-            dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "acp",
-                    "session_id": sid,
-                }))
-                .await
-                .expect("initial ACP session/new should succeed");
-            let original_generation = sessions.get_generation(&sid).await.unwrap();
-            let (captured, release_signal, _) = sessions.set_test_removal_signal_pause();
-
-            let removal_handle = dispatcher.spawn_handle();
-            let removal_sid = sid.clone();
-            let removal = zeroclaw_spawn::spawn!(async move {
-                match method {
-                    "kill" => {
-                        removal_handle
-                            .handle_session_kill(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                    _ => {
-                        removal_handle
-                            .handle_session_delete(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                }
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(1), captured.notified())
-                .await
-                .expect("removal must pause after capturing the target generation");
-
-            dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "chat",
-                    "session_id": sid,
-                }))
-                .await
-                .expect("same-ID Chat replacement should succeed");
-            let successor_generation = sessions.get_generation(&sid).await.unwrap();
-            assert_ne!(successor_generation, original_generation);
-            let successor_token = tokio_util::sync::CancellationToken::new();
-            let (successor_guard, successor_registration) = sessions
-                .acquire_prompt(&sid, Some(successor_generation), successor_token.clone())
-                .await
-                .unwrap();
-
-            release_signal.notify_one();
-            let error = removal
-                .await
-                .expect("removal task must not panic")
-                .expect_err("stale removal must reject a replacement generation");
-            assert_eq!(error.code, SESSION_NOT_FOUND);
-            assert!(
-                !successor_token.is_cancelled(),
-                "stale {method} must not cancel the same-ID successor prompt"
-            );
-            assert_eq!(successor_registration.finish(), None);
-            drop(successor_guard);
-            assert_eq!(
-                sessions.get_generation(&sid).await,
-                Some(successor_generation)
-            );
-            assert_eq!(sessions.chat_mode(&sid).await, Some(ChatMode::Chat));
-            assert!(
-                acp_store.load_session(&sid).unwrap().is_some(),
-                "stale {method} must preserve the original ACP durable row"
-            );
-            assert!(
-                !acp_store.is_session_killed(&sid).unwrap(),
-                "stale {method} must not tombstone the original ACP durable row"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rtg_10197_reaped_prompt_publishes_before_close_kill_or_delete_can_remove_it() {
-        for method in ["close", "kill", "delete"] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = format!("reaped-prompt-before-{method}");
-            dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "acp",
-                    "session_id": sid,
-                }))
-                .await
-                .expect("initial ACP session must succeed");
-            assert!(sessions.remove(&sid).await);
-            assert!(acp_store.load_session(&sid).unwrap().is_some());
-
-            let (prompt_registered, release_registration) =
-                sessions.set_test_prompt_registration_pause();
-            let (rehydrated, release_rehydrated) = sessions.set_test_prompt_rehydration_pause();
-            let prompt_handle = dispatcher.spawn_handle();
-            let prompt_sid = sid.clone();
-            let prompt = zeroclaw_spawn::spawn!(async move {
-                prompt_handle
-                    .handle_session_prompt(&json!({
-                        "session_id": prompt_sid,
-                        "prompt": "rehydrate before removal",
-                    }))
-                    .await
-            });
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                prompt_registered.notified(),
-            )
-            .await
-            .expect("reaped prompt must register its unbound cancellation token");
-
-            let removal_handle = dispatcher.spawn_handle();
-            let removal_sid = sid.clone();
-            let removal = zeroclaw_spawn::spawn!(async move {
-                match method {
-                    "close" => {
-                        removal_handle
-                            .handle_session_close(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                    "kill" => {
-                        removal_handle
-                            .handle_session_kill(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                    _ => {
-                        removal_handle
-                            .handle_session_delete(&json!({ "session_id": removal_sid }))
-                            .await
-                    }
-                }
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while sessions.session_queue.queue_depth(&sid).await < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("removal must attempt its signal and wait behind prompt admission");
-            assert_eq!(
-                sessions.take_cancel_cause(&sid),
-                None,
-                "generation-scoped {method} must not cancel an unbound rehydration token"
-            );
-
-            release_registration.notify_one();
-            tokio::time::timeout(std::time::Duration::from_secs(1), rehydrated.notified())
-                .await
-                .expect("prompt must publish the rehydrated incarnation");
-            let published_generation = sessions
-                .get_generation(&sid)
-                .await
-                .expect("rehydration must bind a live generation before prompt execution");
-            assert!(sessions.cancel_session(&sid));
-            release_rehydrated.notify_one();
-            prompt
-                .await
-                .expect("prompt task must not panic")
-                .expect("the test cancellation must settle the rehydrated prompt");
-
-            let error = removal
-                .await
-                .expect("removal task must not panic")
-                .expect_err("an unbound removal must reject the published incarnation");
-            assert_eq!(error.code, SESSION_NOT_FOUND);
-            assert!(sessions.get_agent(&sid).await.is_some());
-            assert_eq!(
-                sessions.get_generation(&sid).await,
-                Some(published_generation),
-                "rejected {method} must preserve the published incarnation"
-            );
-            assert!(
-                acp_store.load_session(&sid).unwrap().is_some(),
-                "rejected {method} must preserve durable ACP state"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn queued_acp_prompt_rejects_after_ahead_close_removes_its_generation() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-stale-queued-prompt";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("ACP session/new should succeed");
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "test requires durable ACP state that close leaves resumable"
-        );
-
-        let ctx = Arc::clone(&dispatcher.ctx);
-        let (tx, mut updates) = tokio::sync::mpsc::channel(64);
-        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-stale-prompt".into());
-
-        let held = sessions.session_queue.acquire(sid).await.unwrap();
-        let removal_dispatcher = dispatcher.spawn_handle();
-        let removal_sid = sid.to_string();
-        let removal = zeroclaw_spawn::spawn!(async move {
-            removal_dispatcher
-                .handle_session_close(&json!({ "session_id": removal_sid }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sessions.session_queue.queue_depth(sid).await < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("removal must queue ahead of the prompt");
-
-        let prompt_dispatcher = dispatcher.spawn_handle();
-        let prompt_sid = sid.to_string();
-        let prompt = zeroclaw_spawn::spawn!(async move {
-            prompt_dispatcher
-                .handle_session_prompt(&json!({
-                    "session_id": prompt_sid,
-                    "prompt": "must not run after removal",
-                }))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sessions.session_queue.queue_depth(sid).await < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("prompt must queue behind the removal");
-
-        drop(held);
-        removal
-            .await
-            .expect("removal task must not panic")
-            .expect("removal must succeed");
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "session/close must leave the ACP row available to expose stale rehydration"
-        );
-        let error = prompt
-            .await
-            .expect("prompt task must not panic")
-            .expect_err("queued prompt must reject the removed generation");
-        assert_eq!(error.code, SESSION_NOT_FOUND);
-        let raw = updates
-            .try_recv()
-            .expect("stale prompt rejection must emit terminal session/update");
-        let update: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(update["method"], notification::SESSION_UPDATE);
-        assert_eq!(update["params"]["session_id"], sid);
-        assert_eq!(update["params"]["outcome"], "failed");
-        assert!(sessions.get_agent(sid).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn acp_resume_recovers_persisted_cwd() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-cwd-resume-001";
-        let original_cwd = tmp.path().join("project-dir").to_string_lossy().to_string();
-
-        // First create the session with an explicit cwd.
-        let created = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-                "cwd": original_cwd,
-            }))
-            .await
-            .expect("initial session/new should succeed");
-        assert_eq!(created["workspace_dir"], original_cwd);
-        assert_eq!(
-            acp_store.load_session(sid).unwrap().unwrap().workspace_dir,
-            original_cwd
-        );
-
-        // Resume with NO cwd: the daemon must report the persisted cwd, not the
-        // agent workspace dir.
-        let resumed = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("resume session/new should succeed");
-        assert_eq!(
-            resumed["workspace_dir"], original_cwd,
-            "resume must keep the retained session's cwd, not default it"
-        );
-    }
-
-    #[tokio::test]
-    async fn reaped_acp_session_rehydrates_without_memory_tools() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-reaped-mem-001";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should succeed");
-
-        // Reap the in-memory session, leaving the durable row to rehydrate from.
-        assert!(sessions.remove(sid).await, "reap must remove the session");
-
-        let _session_guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let recovered = dispatcher
-            .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
-            .await
-            .expect("an operator's rehydration is never refused")
-            .expect("a reaped ACP session must rehydrate to a working agent");
-
-        let agent = recovered.lock().await;
-        let tool_names = agent.tool_names();
-        for &mem_tool in MEMORY_TOOLS {
-            assert!(
-                !tool_names.contains(&mem_tool),
-                "rehydrated ACP session must NOT expose `{mem_tool}` — found in tool list: {tool_names:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn acp_cancel_retains_provider_safe_live_history_for_follow_up() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (mut dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-cancel-follow-up-history";
-        acp_store
-            .create_session(sid, "test-agent", "/tmp", None)
-            .unwrap();
-
-        let prior = vec![
-            ConversationMessage::Chat(ChatMessage::user("prior question")),
-            ConversationMessage::Chat(ChatMessage::assistant("prior model answer")),
-        ];
-        acp_store.append_turn(sid, &prior).unwrap();
-
-        let seen_messages = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut agent = crate::agent::agent::Agent::builder()
-            .model_provider(Box::new(AcpHistoryProbeProvider {
-                seen_messages: Arc::clone(&seen_messages),
-                started: started_tx,
-                chunk_seen: chunk_tx,
-                calls,
-                cancel_first: true,
-            }))
-            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                vec![],
-            ))
-            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-            .observer(Arc::new(crate::observability::noop::NoopObserver))
-            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-            .workspace_dir(tmp.path().to_path_buf())
-            .agent_alias("test-agent".to_string())
-            .build()
-            .unwrap();
-        agent.seed_conversation_history(prior);
-        sessions
-            .insert(
-                sid.to_string(),
-                crate::rpc::session::RpcSession::new(
-                    agent,
-                    "test-agent",
-                    tmp.path().to_str().unwrap(),
-                    crate::rpc::types::ChatMode::Acp,
-                )
-                .with_owner(Some("history-owner".to_string())),
-            )
-            .await
-            .unwrap();
-
-        dispatcher.set_tui_id_for_test(Some("history-owner".to_string()));
-        let prompt_handle = dispatcher.spawn_handle();
-        let prompt_task = zeroclaw_spawn::spawn!(async move {
-            prompt_handle
-                .handle_session_prompt(&json!({
-                    "session_id": sid,
-                    "prompt": "first prompt",
-                }))
-                .await
-        });
-        started_rx
-            .recv()
-            .await
-            .expect("the first ACP provider request must be observed");
-        chunk_rx
-            .recv()
-            .await
-            .expect("the first ACP partial response must be observed");
-        tokio::task::yield_now().await;
-
-        let cancelled = dispatcher
-            .handle_session_cancel(&json!({"session_id": sid}))
-            .await
-            .expect("the owning client must be allowed to cancel");
-        assert_eq!(cancelled["cancelled"], json!(true));
-        let first_result = tokio::time::timeout(std::time::Duration::from_secs(2), prompt_task)
-            .await
-            .expect("cooperative ACP cancellation must settle")
-            .expect("the prompt task must not panic")
-            .expect("the cancelled prompt must return a result");
-        assert_eq!(first_result["stop_reason"], json!("cancelled"));
-
-        let neutral = crate::i18n::get_required_cli_string("turn-stream-interrupted");
-        let synthetic = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-        let durable = acp_store.load_session(sid).unwrap().unwrap();
-        let retained = durable
-            .retained_context
-            .as_ref()
-            .expect("cancel finalization saves provider context");
-        assert!(
-            !serde_json::to_string(retained)
-                .unwrap()
-                .contains(&synthetic)
-        );
-        assert!(retained.iter().any(|message| matches!(message,
-            ConversationMessage::Chat(chat) if chat.content == "partial model answer")));
-        let reopened = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
-        assert_eq!(
-            serde_json::to_value(
-                reopened
-                    .load_session(sid)
-                    .unwrap()
-                    .unwrap()
-                    .retained_context
-            )
-            .unwrap(),
-            serde_json::to_value(&durable.retained_context).unwrap()
-        );
-        assert!(durable.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "system" && chat.content == neutral
-        )));
-        assert!(!durable.messages.iter().any(|message| matches!(
-            message,
-            ConversationMessage::Chat(chat) if chat.content.contains(&synthetic)
-        )));
-
-        let follow_up_handle = dispatcher.spawn_handle();
-        let follow_up = zeroclaw_spawn::spawn!(async move {
-            follow_up_handle
-                .handle_session_prompt(&json!({
-                    "session_id": sid,
-                    "prompt": "follow up",
-                }))
-                .await
-        });
-        started_rx
-            .recv()
-            .await
-            .expect("the follow-up ACP provider request must be observed");
-        let follow_up_result = follow_up.await.expect("follow-up task must not panic");
-        assert!(
-            follow_up_result.is_ok(),
-            "the retained ACP session must accept a follow-up: {follow_up_result:?}"
-        );
-
-        {
-            let seen = seen_messages.lock();
-            assert_eq!(seen.len(), 2);
-            let follow_up_request = &seen[1];
-            assert!(follow_up_request.iter().any(|message| matches!(
-                message,
-                chat if chat.content == "prior model answer"
-            )));
-            assert!(follow_up_request.iter().any(|message| matches!(
-                message,
-                chat if chat.content == "partial model answer"
-            )));
-            assert!(!follow_up_request.iter().any(|message| matches!(
-                message,
-                chat if chat.content.contains(&synthetic) || chat.content.contains(&neutral)
-            )));
-        }
-        assert!(
-            sessions.remove(sid).await,
-            "the live session must be reaped"
-        );
-        let _session_guard = sessions.session_queue.acquire(sid).await.unwrap();
-        let recovered = dispatcher
-            .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
-            .await
-            .expect("an operator's rehydration is never refused")
-            .expect("the cancellation-produced ACP row must rehydrate");
-        sessions
-            .await_pending_generation(sid, std::time::Duration::from_secs(5))
-            .await
-            .expect("rehydrated route must settle before installing the probe provider");
-        let rehydrated_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (rehydrated_started_tx, mut rehydrated_started_rx) =
-            tokio::sync::mpsc::unbounded_channel();
-        let (rehydrated_chunk_tx, _rehydrated_chunk_rx) = tokio::sync::mpsc::unbounded_channel();
-        recovered
-            .lock()
-            .await
-            .set_model_provider(Box::new(AcpHistoryProbeProvider {
-                seen_messages: Arc::clone(&rehydrated_seen),
-                started: rehydrated_started_tx,
-                chunk_seen: rehydrated_chunk_tx,
-                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                cancel_first: false,
-            }));
-        drop(_session_guard);
-
-        let rehydrated_prompt_handle = dispatcher.spawn_handle();
-        let rehydrated_prompt = zeroclaw_spawn::spawn!(async move {
-            rehydrated_prompt_handle
-                .handle_session_prompt(&json!({
-                    "session_id": sid,
-                    "prompt": "rehydrated follow up",
-                }))
-                .await
-        });
-        rehydrated_started_rx
-            .recv()
-            .await
-            .expect("the rehydrated provider request must be observed");
-        assert!(
-            rehydrated_prompt
-                .await
-                .expect("rehydrated prompt task must not panic")
-                .is_ok()
-        );
-
-        let rehydrated_seen = rehydrated_seen.lock();
-        assert_eq!(rehydrated_seen.len(), 1);
-        assert!(rehydrated_seen[0].iter().any(|message| matches!(
-            message,
-            chat if chat.content == "prior model answer"
-        )));
-        assert!(rehydrated_seen[0].iter().any(|message| matches!(
-            message,
-            chat if chat.content == "partial model answer"
-        )));
-        assert!(!rehydrated_seen[0].iter().any(|message| matches!(
-            message,
-            chat if chat.content.contains(&synthetic) || chat.content.contains(&neutral)
-        )));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn acp_session_removal_hard_abort_and_storage_failure_recovery() {
-        for method in ["close", "kill", "kill_failure", "delete_failure"] {
-            let storage_failure = method.ends_with("_failure");
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = make_acp_test_config(&tmp);
-            let data_dir = config.data_dir.clone();
-            let (dispatcher, sessions, _chat_backend, acp_store) =
-                make_persistence_test_dispatcher(config, &data_dir);
-            let sid = "acp-hard-removal-entry-pause";
-            acp_store
-                .create_session(sid, "test-agent", "/tmp", None)
-                .unwrap();
-            acp_store
-                .append_turn(
-                    sid,
-                    &[
-                        ConversationMessage::Chat(ChatMessage::user("previous question")),
-                        ConversationMessage::Chat(ChatMessage::assistant(
-                            "previous durable answer",
-                        )),
-                    ],
-                )
-                .unwrap();
-            let db = rusqlite::Connection::open(data_dir.join("sessions/acp-sessions.db")).unwrap();
-            if storage_failure {
-                // Fail only the requested removal, not checkpoint persistence.
-                let operation = if method == "kill_failure" {
-                    "UPDATE OF killed_at"
-                } else {
-                    "DELETE"
-                };
-                db.execute_batch(&format!(
-                    "CREATE TRIGGER reject_removal BEFORE {operation} ON acp_sessions
-                     BEGIN SELECT RAISE(ABORT, 'injected removal failure'); END;"
-                ))
-                .unwrap();
-            }
-            let (entry_pause, entered, _release) = crate::agent::agent::TestTurnEntryPause::new();
-            let agent = crate::agent::agent::Agent::builder()
-                .model_provider(Box::new(FailingProvider))
-                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                    vec![],
-                ))
-                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
-                .observer(Arc::new(crate::observability::noop::NoopObserver))
-                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
-                .workspace_dir(tmp.path().to_path_buf())
-                .agent_alias("test-agent".to_string())
-                .test_turn_entry_pause(entry_pause)
-                .build()
-                .unwrap();
-            sessions
-                .insert(
-                    sid.to_string(),
-                    crate::rpc::session::RpcSession::new(
-                        agent,
-                        "test-agent",
-                        tmp.path().to_str().unwrap(),
-                        crate::rpc::types::ChatMode::Acp,
-                    ),
-                )
-                .await
-                .unwrap();
-
-            let prompt_handle = dispatcher.spawn_handle();
-            let prompt_task = zeroclaw_spawn::spawn!(async move {
-                prompt_handle
-                    .handle_session_prompt(&json!({
-                        "session_id": sid,
-                        "prompt": "pause before provider",
-                    }))
-                    .await
-            });
-            entered.notified().await;
-            assert!(
-                !prompt_task.is_finished(),
-                "the prompt must remain paused after acquiring the Agent"
-            );
-
-            let removal_handle = dispatcher.spawn_handle();
-            let removal_task = zeroclaw_spawn::spawn!(async move {
-                match method {
-                    "close" => {
-                        removal_handle
-                            .handle_session_close(&json!({"session_id": sid}))
-                            .await
-                    }
-                    "delete_failure" => {
-                        removal_handle
-                            .handle_session_delete(&json!({"session_id": sid}))
-                            .await
-                    }
-                    _ => {
-                        removal_handle
-                            .handle_session_kill(&json!({"session_id": sid}))
-                            .await
-                    }
-                }
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while sessions.session_queue.queue_depth(sid).await < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("removal must signal cancellation and queue behind the admitted turn");
-            assert!(!prompt_task.is_finished());
-            assert!(!removal_task.is_finished());
-
-            tokio::time::advance(std::time::Duration::from_secs(5)).await;
-            let prompt_result = prompt_task
-                .await
-                .expect("hard-aborted prompt task must not panic")
-                .expect("hard-aborted prompt must return a cancellation result");
-            assert_eq!(prompt_result["stop_reason"], json!("cancelled"));
-            assert_eq!(prompt_result["content"], json!(""));
-
-            let removal_result = removal_task.await.expect("removal task must not panic");
-            if storage_failure {
-                let error = removal_result.expect_err("durable removal must fail");
-                assert_eq!(error.code, INTERNAL_ERROR);
-                assert!(!acp_store.is_session_killed(sid).unwrap());
-                db.execute_batch("DROP TRIGGER reject_removal;").unwrap();
-            } else {
-                let removed = removal_result.expect("removal must succeed");
-                assert_eq!(
-                    removed[if method == "close" {
-                        "closed"
-                    } else {
-                        "killed"
-                    }],
-                    json!(true)
-                );
-            }
-            assert!(sessions.get_agent(sid).await.is_none());
-            if method == "close" {
-                assert!(!acp_store.is_session_killed(sid).unwrap());
-                assert!(
-                    acp_store
-                        .recover_turn_checkpoint(sid, "interrupted")
-                        .unwrap(),
-                    "close or failed removal must retain the recoverable checkpoint"
-                );
-                let restored = acp_store.load_session(sid).unwrap().unwrap();
-                assert!(restored.messages.iter().any(|message| matches!(
-                    message,
-                    ConversationMessage::Chat(chat) if chat.content == "pause before provider"
-                )));
-            } else if method == "kill" {
-                assert!(acp_store.is_session_killed(sid).unwrap());
-                assert!(
-                    !acp_store
-                        .recover_turn_checkpoint(sid, "must not promote after hard kill")
-                        .unwrap(),
-                    "a killed session must reject checkpoint promotion"
-                );
-            }
-
-            let resumed = dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent",
-                    "chat_mode": "acp",
-                    "session_id": sid,
-                }))
-                .await;
-            assert_eq!(
-                resumed.is_ok(),
-                method == "close" || storage_failure,
-                "close and failed removal must remain resumable"
-            );
-            if storage_failure {
-                // Exercise normal resume recovery, not a test-only promotion.
-                assert!(
-                    !acp_store
-                        .recover_turn_checkpoint(sid, "unexpected second recovery")
-                        .unwrap()
-                );
-                let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-                let (started, _started_rx) = tokio::sync::mpsc::unbounded_channel();
-                let (chunk_seen, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
-                sessions
-                    .get_agent(sid)
-                    .await
-                    .unwrap()
-                    .lock()
-                    .await
-                    .set_model_provider(Box::new(AcpHistoryProbeProvider {
-                        seen_messages: Arc::clone(&seen),
-                        started,
-                        chunk_seen,
-                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        cancel_first: false,
-                    }));
-                let result = dispatcher
-                    .handle_session_prompt(&json!({
-                        "session_id": sid,
-                        "prompt": "continue after failed removal",
-                    }))
-                    .await
-                    .expect("a fresh prompt must succeed after storage recovery");
-                assert_eq!(result["stop_reason"], json!("end_turn"));
-                assert_eq!(result["content"], json!("follow-up answer"));
-                let seen = seen.lock();
-                assert_eq!(seen.len(), 1);
-                assert!(
-                    seen[0]
-                        .iter()
-                        .any(|message| message.content == "pause before provider")
-                );
-                assert!(
-                    seen[0]
-                        .iter()
-                        .any(|message| message.content == "previous durable answer")
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn killed_acp_session_does_not_rehydrate_from_durable_store() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-killed-001";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should succeed");
-
-        assert!(
-            sessions.get_agent(sid).await.is_some(),
-            "freshly created session must be live in memory"
-        );
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "durable row must exist before kill"
-        );
-
-        dispatcher
-            .handle_session_kill(&json!({ "session_id": sid }))
-            .await
-            .expect("session/kill should succeed");
-
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "session/kill must remove the live in-memory agent"
-        );
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "session/kill must preserve durable history"
-        );
-
-        let recovered = dispatcher
-            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
-            .await
-            .expect("an operator's rehydration is never refused");
-        assert!(
-            recovered.is_none(),
-            "admin-killed ACP sessions must stay killed instead of rehydrating \
-             from durable history on the next prompt"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "failed rehydrate must leave the session absent from memory"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_kill_uses_durable_fallback_after_live_acp_session_is_removed() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-kill-after-reap-001";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should create the ACP row");
-        assert!(
-            sessions.remove(sid).await,
-            "test reaper removes the live owner"
-        );
-
-        let killed = dispatcher
-            .handle_session_kill(&json!({ "session_id": sid }))
-            .await
-            .expect("durable ACP fallback should mark the row");
-        assert_eq!(killed["killed"], json!(true));
-        assert!(acp_store.is_session_killed(sid).unwrap());
-
-        let repeated = dispatcher
-            .handle_session_kill(&json!({ "session_id": sid }))
-            .await
-            .expect("repeated kill should be idempotent");
-        assert_eq!(
-            repeated["killed"],
-            json!(false),
-            "an already-killed durable row is not a new kill"
-        );
-    }
-
-    #[tokio::test]
-    async fn killed_acp_session_new_resume_is_rejected() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-killed-resume-001";
-        dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await
-            .expect("session/new should create the original ACP session");
-        dispatcher
-            .handle_session_kill(&json!({ "session_id": sid }))
-            .await
-            .expect("session/kill should succeed");
-
-        let resumed = dispatcher
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "exclude_memory": true,
-                "chat_mode": "acp",
-                "session_id": sid,
-            }))
-            .await;
-
-        assert!(
-            resumed.is_err(),
-            "session/new must not revive a killed ACP session"
-        );
-        assert!(
-            sessions.get_agent(sid).await.is_none(),
-            "rejected resume must leave the killed session absent from memory"
-        );
-        assert!(
-            acp_store.load_session(sid).unwrap().is_some(),
-            "rejected resume must preserve durable history"
-        );
-    }
-
-    #[tokio::test]
-    async fn acp_session_new_resume_rejects_agent_alias_mismatch_before_checkpoint_recovery() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, sessions, _chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "acp-alias-mismatch-001";
-        acp_store
-            .create_session(sid, "test-agent", "/tmp/test-agent", None)
-            .expect("test should seed durable ACP session");
-
-        acp_store
-            .begin_turn_checkpoint(
-                sid,
-                "pending-turn",
-                &[ConversationMessage::Chat(ChatMessage::user(
-                    "pending question",
-                ))],
-            )
-            .unwrap();
-        for cwd in [None, Some("/tmp/explicit-resume-cwd")] {
-            let resumed = dispatcher
-                .handle_session_new_for_test(&json!({
-                    "agent_alias": "test-agent-2",
-                    "exclude_memory": true,
-                    "chat_mode": "acp",
-                    "session_id": sid,
-                    "cwd": cwd,
-                }))
-                .await;
-
-            let err = resumed.expect_err("session/new must reject ACP alias mismatches");
-            assert_eq!(err.code, INVALID_PARAMS);
-            assert!(
-                sessions.get_agent(sid).await.is_none(),
-                "rejection must not create a live session"
-            );
-            assert!(
-                acp_store
-                    .load_session(sid)
-                    .unwrap()
-                    .unwrap()
-                    .messages
-                    .is_empty(),
-                "rejection must not promote the pending checkpoint"
-            );
-        }
-        assert!(
-            acp_store
-                .recover_turn_checkpoint(sid, "test recovery")
-                .unwrap(),
-            "rejected mismatched resumes must preserve the recoverable checkpoint"
-        );
-    }
-
-    /// chat_mode omitted (or =chat) creates rows via session_backend,
-    /// acp-sessions.db stays empty for that session_id.
-    #[tokio::test]
-    async fn chat_session_new_writes_to_chat_backend_only() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = make_acp_test_config(&tmp);
-        let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, chat_backend, acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
-
-        let sid = "chat-routing-001";
-        let params = json!({
-            "agent_alias": "test-agent",
-            "session_id": sid,
-        });
-
-        dispatcher
-            .handle_session_new_for_test(&params)
-            .await
-            .expect("session/new should succeed");
-
-        assert!(
-            acp_store.load_session(sid).unwrap().is_none(),
-            "Chat session must NOT touch acp_session_store"
-        );
-
-        let key = format!("rpc_{sid}");
-        let metadata = chat_backend.list_sessions_with_metadata();
-        let entry = metadata
-            .iter()
-            .find(|m| m.key == key)
-            .expect("Chat session must be registered in session_backend metadata");
-        assert_eq!(
-            entry.agent_alias.as_deref(),
-            Some("test-agent"),
-            "Chat session must stamp its agent_alias in session_backend (got: {:?})",
-            entry.agent_alias
-        );
     }
 
     // ── config/set secret-routing ────────────────────────────────
@@ -37647,62 +32944,6 @@ mod tests {
         let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
         dispatcher.set_authenticated_for_test();
         dispatcher
-    }
-
-    fn make_supervised_generation_dispatcher(
-        config: zeroclaw_config::schema::Config,
-    ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-
-        crate::agent::loop_::register_approval_channel_map_fn(Box::new(|_| HashMap::new()));
-        let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let clear_count = Arc::clone(&clears);
-        let control = Arc::new(crate::daemon::ChannelGenerationControl::new(Some(
-            Arc::new(move || {
-                clear_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }),
-        )));
-        let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = crate::LiveConfigAuthority::for_tests(config);
-        let data_dir = authority.live_handle().read().data_dir.clone();
-        let acp_session_store = Some(Arc::new(
-            zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir)
-                .expect("supervised test ACP store"),
-        ));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
-            16,
-            Arc::new(SessionActorQueue::new(4, 10, 60)),
-        ));
-        let (reload_tx, _) = tokio::sync::watch::channel(false);
-        let ctx = Arc::new(RpcContext {
-            config: authority.live_handle(),
-            config_authority: authority.clone(),
-            agent_lifecycle: authority.agent_lifecycle(),
-            channel_generation_control: Some(control),
-            config_commit_pause: None,
-            sessions,
-            session_backend: None,
-            memory: None,
-            cost_tracker: None,
-            event_tx: None,
-            event_history: None,
-            subscriptions: Arc::new(crate::rpc::subscription::SubscriptionHub::new()),
-            reload_tx: Some(reload_tx),
-            gateway_shutdown_tx: None,
-            approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
-            tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
-            acp_session_store,
-            sop_engine: None,
-            sop_driver_handles: None,
-            sop_audit: None,
-            hooks: None,
-            cert_audit: None,
-            auth,
-        });
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-supervised-generation".to_string());
-        dispatcher.set_authenticated_for_test();
-        (dispatcher, clears)
     }
 
     fn make_secret_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
@@ -37895,88 +33136,6 @@ mod tests {
             assert_eq!(result["deleted"], true);
             assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
         });
-    }
-
-    #[tokio::test]
-    async fn agent_delete_cancels_reaped_acp_prompt_without_stranding_reconciliation() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = make_acp_test_config(&tmp);
-        let delete_workspace = tmp.path().join("delete-agent-workspace");
-        std::fs::create_dir_all(&delete_workspace).unwrap();
-        let mut delete_agent = config.agents["test-agent"].clone();
-        delete_agent.workspace.path = Some(delete_workspace);
-        config
-            .agents
-            .insert("delete-agent".to_string(), delete_agent);
-        config.save().await.unwrap();
-
-        let save_gate =
-            zeroclaw_config::schema::test_post_replace_pause_gate::arm(config.config_path.clone());
-        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
-        let ctx = Arc::clone(&dispatcher.ctx);
-        let sessions = Arc::clone(&ctx.sessions);
-        let acp_store = ctx
-            .acp_session_store
-            .clone()
-            .expect("supervised dispatcher has an ACP store");
-        let session_id = "reaped-acp-during-other-agent-delete";
-        acp_store
-            .create_session(session_id, "test-agent", tmp.path().to_str().unwrap(), None)
-            .expect("seed restorable ACP session");
-        let (prompt_registered, release_prompt) = sessions.set_test_prompt_registration_pause();
-
-        let delete_handle = dispatcher.spawn_handle();
-        let deletion = zeroclaw_spawn::spawn!(async move {
-            delete_handle
-                .handle_agent_delete(&json!({"alias": "delete-agent"}))
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), save_gate.wait_paused())
-            .await
-            .expect("deletion holds the config lock across persistence");
-
-        let prompt_handle = dispatcher.spawn_handle();
-        let prompt = zeroclaw_spawn::spawn!(async move {
-            prompt_handle
-                .handle_session_prompt(&json!({
-                    "session_id": session_id,
-                    "prompt": "must cancel before recovery publication",
-                }))
-                .await
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            prompt_registered.notified(),
-        )
-        .await
-        .expect("reaped prompt registers cancellation before deletion resumes");
-        assert!(sessions.has_inflight_turn(session_id));
-        assert!(ctx.config_authority.config_write_lock_is_held());
-        save_gate.release();
-        release_prompt.notify_one();
-        let prompt_result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
-            .await
-            .expect("cancelled prompt must not deadlock after config publication")
-            .expect("prompt task joins")
-            .expect("cancellation returns a terminal prompt result");
-        assert_eq!(prompt_result["stop_reason"], "cancelled");
-        let delete_result = tokio::time::timeout(std::time::Duration::from_secs(5), deletion)
-            .await
-            .expect("deletion completes after prompt registration drains")
-            .expect("delete task joins")
-            .expect("delete succeeds");
-        assert_eq!(delete_result["deleted"], true);
-
-        assert!(!sessions.has_inflight_turn(session_id));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sessions.await_pending_generation(session_id, std::time::Duration::from_secs(5)),
-        )
-        .await
-        .expect("cancellation must not strand a pending rehydration behind channel retirement")
-        .expect("no pending rehydration may remain");
-        assert!(acp_store.load_session(session_id).unwrap().is_some());
-        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -41622,8 +36781,14 @@ mod tests {
             ..Default::default()
         };
         config.save().await.expect("seed config.toml");
-        let tracker =
-            Arc::new(zeroclaw_config::cost::tracker::CostTracker::new(cost, tmp.path()).unwrap());
+        let tracker = Arc::new(
+            zeroclaw_config::cost::tracker::CostTracker::new(
+                cost,
+                &config.data_dir,
+                &config.channels.session_backend,
+            )
+            .unwrap(),
+        );
         // $3.00 recorded today against a $1.00 daily limit.
         tracker
             .record_usage(TokenUsage::new(
@@ -41689,8 +36854,14 @@ mod tests {
             ..Default::default()
         };
         config.save().await.expect("seed config.toml");
-        let tracker =
-            Arc::new(zeroclaw_config::cost::tracker::CostTracker::new(cost, tmp.path()).unwrap());
+        let tracker = Arc::new(
+            zeroclaw_config::cost::tracker::CostTracker::new(
+                cost,
+                &config.data_dir,
+                &config.channels.session_backend,
+            )
+            .unwrap(),
+        );
         // $3.00 recorded today against a $10.00 daily limit.
         tracker
             .record_usage(TokenUsage::new(
@@ -48808,6 +43979,7 @@ mod tests {
             "alpha".into(),
             AliasedAgentConfig {
                 enabled: true,
+                model_provider: "dummy".into(),
                 risk_profile: "session-profile".into(),
                 ..AliasedAgentConfig::default()
             },
@@ -48938,6 +44110,124 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn session_new_refuses_a_disabled_granted_agent() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = session_new_roster_config(&tmp, 4242);
+            {
+                let agent = config
+                    .agents
+                    .get_mut("alpha")
+                    .expect("the fixture agent exists");
+                agent.model_provider = "dummy".into();
+                agent.enabled = false;
+            }
+            let ctx = enforcement_ctx(config);
+            let (alice, _rx) = roster_peer(&ctx, 4242).await;
+            let session_id = "sess-disabled-agent".to_string();
+            let params = json!({
+                "agent_alias": "alpha",
+                "chat_mode": "chat",
+                "session_id": session_id,
+                "cwd": tmp.path().join("workspace"),
+            });
+
+            let err = alice
+                .handle_session_new_for_test(&params)
+                .await
+                .expect_err("a granted but disabled agent must not start a session");
+            assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+            assert!(err.message.contains("not enabled for dispatch"), "{err:?}");
+            assert!(
+                !ctx.sessions.list_ids().await.contains(&session_id),
+                "the refused session/new must not publish a live session"
+            );
+        });
+    }
+
+    #[test]
+    fn session_new_refuses_a_granted_agent_without_a_model_provider() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = session_new_roster_config(&tmp, 4242);
+            config
+                .agents
+                .get_mut("alpha")
+                .expect("the fixture agent exists")
+                .model_provider = Default::default();
+            let ctx = enforcement_ctx(config);
+            let (alice, _rx) = roster_peer(&ctx, 4242).await;
+            let session_id = "sess-unbound-agent".to_string();
+            let params = json!({
+                "agent_alias": "alpha",
+                "chat_mode": "chat",
+                "session_id": session_id,
+                "cwd": tmp.path().join("workspace"),
+            });
+
+            let err = alice
+                .handle_session_new_for_test(&params)
+                .await
+                .expect_err("an agent without a model provider must not start a session");
+            assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+            assert!(err.message.contains("not enabled for dispatch"), "{err:?}");
+            assert!(
+                !ctx.sessions.list_ids().await.contains(&session_id),
+                "the refused session/new must not publish a live session"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn session_prompt_refuses_after_admission_when_the_agent_is_disabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let agent_workspace = config.agent_workspace_dir("test-agent");
+        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let sid = "s-prompt-disabled-agent";
+        install_state_test_session_owned_at(
+            &ctx.sessions,
+            &chat_backend,
+            sid,
+            provider,
+            None,
+            Some("user:alice"),
+            &agent_workspace,
+        )
+        .await;
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+
+        let mut disabled = ctx.config.snapshot();
+        disabled
+            .agents
+            .get_mut("test-agent")
+            .expect("the fixture agent exists")
+            .enabled = false;
+        ctx.config_authority.publish_for_test(disabled);
+
+        send_prompt(&mut alice, 7, sid, 3).await;
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(
+            response["error"]["code"],
+            json!(INVALID_PARAMS),
+            "{response}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not enabled for dispatch"),
+            "{response}"
+        );
+        assert_turn_refused(&notifications, sid, 3);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
     }
 
     #[test]

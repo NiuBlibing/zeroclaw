@@ -200,6 +200,88 @@ fn acp_public_ids_are_opaque_even_when_they_look_like_transcript_wrappers() {
         assert!(rows.iter().any(|row| row.session_id.as_str() == "fixture"));
     }
 }
+
+#[test]
+fn master_acp_gateway_cutover_preserves_newer_history_and_deletion() {
+    use crate::session_repository::{SessionRepository, SessionRestore};
+    use zeroclaw_api::model_provider::ConversationMessage;
+
+    for sqlite in [false, true] {
+        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+            let directory = tempfile::tempdir().unwrap();
+            let old = old_source(directory.path(), sqlite, 1);
+            for id in ["gw_closed", "gw_removed"] {
+                old.rewrite_messages(id, &[ChatMessage::user("stale gateway history")])
+                    .unwrap();
+            }
+            drop(old);
+            let acp = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
+            for id in ["fixture", "closed"] {
+                acp.create_session(id, "fixture", "/workspace", None)
+                    .unwrap();
+                acp.append_turn(
+                    id,
+                    &[ConversationMessage::Chat(ChatMessage::user(
+                        "newer ACP history",
+                    ))],
+                )
+                .unwrap();
+            }
+            acp.mark_session_killed("closed").unwrap();
+            drop(acp);
+            let conn =
+                rusqlite::Connection::open(directory.path().join("sessions/acp-sessions.db"))
+                    .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE acp_legacy_gateway_imports (legacy_key TEXT PRIMARY KEY NOT NULL);
+                 INSERT INTO acp_legacy_gateway_imports VALUES
+                     ('gw_fixture'), ('gw_closed'), ('gw_removed');
+                 ALTER TABLE acp_sessions ADD COLUMN name TEXT;
+                 UPDATE acp_sessions SET name='renamed session' WHERE session_uuid='fixture';",
+            )
+            .unwrap();
+            drop(conn);
+
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            let repo = SessionRepository::new(directory.path()).unwrap();
+            let transcript = repo.load_session("fixture").unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(transcript.messages).unwrap(),
+                serde_json::to_value(vec![ConversationMessage::Chat(ChatMessage::user(
+                    "newer ACP history"
+                ))])
+                .unwrap()
+            );
+            assert!(matches!(
+                repo.load_session_for_restore("closed").unwrap(),
+                SessionRestore::Killed
+            ));
+            assert!(!repo.contains_session("removed").unwrap());
+            assert_eq!(repo.list_sessions().unwrap().len(), 1);
+            assert_eq!(
+                repo.catalog()
+                    .unwrap()
+                    .query()
+                    .index_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.session_id.as_str() == "fixture")
+                    .unwrap()
+                    .title
+                    .as_deref(),
+                Some("renamed session")
+            );
+            assert!(
+                directory
+                    .path()
+                    .join("sessions/acp-sessions.db.backup")
+                    .is_file()
+            );
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            assert!(!repo.contains_session("removed").unwrap());
+        }
+    }
+}
 use crate::{
     session_events::upgrade::fixtures::session_store::SessionStore,
     session_events::upgrade::fixtures::sqlite::SqliteSessionBackend,

@@ -19,6 +19,9 @@
 //! `looks_like_image`), but `kind` is independent and may disagree with both.
 use serde::{Deserialize, Serialize};
 
+mod content;
+pub use content::{ContentPart, FileId, FileIdGenerationError, InvalidFileId};
+
 /// Classifies an attachment by MIME type or file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {

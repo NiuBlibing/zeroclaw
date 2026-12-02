@@ -24,7 +24,7 @@ pub struct AcpChannel {
     rpc: Arc<RpcOutbound>,
     /// How long to wait for a `session/request_permission` response before
     /// giving up and returning an error. Callers that never respond (crash,
-    /// network drop, user closes IDE) would otherwise park `execute_tool_call`
+    /// network drop, user closes IDE) would otherwise park `request_approval_attributed`
     /// forever and hold the session slot against `max_sessions`.
     approval_timeout: Duration,
     client_caps: ElicitationCapabilities,
@@ -773,7 +773,7 @@ mod tests {
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
     }
 
-    // -- Elicitation-path tests (Task 5) ---------------------------------
+    // -- Elicitation-path tests ---------------------------------
 
     #[tokio::test]
     async fn choice_outcome_preserves_wire_decline_cancel_and_timeout() {

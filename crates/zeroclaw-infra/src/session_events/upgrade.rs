@@ -38,6 +38,7 @@ pub fn upgrade_installation(
     };
     let store = open_event_store(data_dir, target.name())?;
     let mut existing = installation::session_ids(data_dir, target)?;
+    let imported_gateway_keys = readers::imported_gateway_keys(&directory).map_err(storage)?;
     let mut sqlite_keys = BTreeSet::new();
     if directory
         .join("sessions.db")
@@ -49,6 +50,9 @@ pub fn upgrade_installation(
         let source = LegacySqliteReader::open(&directory).map_err(storage)?;
         for family in source.upgrade_keys().map_err(storage)? {
             sqlite_keys.insert(family.clone());
+            if imported_gateway_keys.contains(&family) {
+                continue;
+            }
             let metadata = source.upgrade_metadata(&family).map_err(storage)?;
             let alias = metadata
                 .as_ref()
@@ -118,7 +122,9 @@ pub fn upgrade_installation(
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| AppendError::Corrupt("non-UTF-8 trim source key".into()))?;
-            if !existing.contains_key(session_id(family)?.as_str()) {
+            if !existing.contains_key(session_id(family)?.as_str())
+                && !imported_gateway_keys.contains(family)
+            {
                 return Err(AppendError::Corrupt(
                     "trim source has no completed history import".into(),
                 ));
@@ -173,7 +179,7 @@ pub fn upgrade_installation(
                     "divergent SQLite and JSONL legacy history".into(),
                 ));
             }
-        } else {
+        } else if !imported_gateway_keys.contains(family) {
             import_one(
                 store.as_ref(),
                 family,

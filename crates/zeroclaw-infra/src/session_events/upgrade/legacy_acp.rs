@@ -93,11 +93,26 @@ impl LegacyAcpStore {
         session_uuid: &str,
     ) -> Result<Vec<(String, serde_json::Value)>> {
         let conn = self.legacy_connection()?;
+        let has_name: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name='name')",
+            [],
+            |row| row.get(0),
+        )?;
+        let title: Option<String> = if has_name {
+            conn.query_row(
+                "SELECT name FROM acp_sessions WHERE session_uuid=?1",
+                params![session_uuid],
+                |row| row.get(0),
+            )?
+        } else {
+            None
+        };
         let (workspace, surface, tokens, plan): (String, Option<String>, i64, Option<String>) = conn.query_row(
             "SELECT workspace_dir, interaction_surface, token_count, plan_json FROM acp_sessions WHERE session_uuid=?1",
             params![session_uuid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let mut fields = vec![
+            ("title".into(), serde_json::json!(title)),
             ("workspace_dir".into(), serde_json::json!(workspace)),
             ("interaction_surface".into(), serde_json::json!(surface)),
             (

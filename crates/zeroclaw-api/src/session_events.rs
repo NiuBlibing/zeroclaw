@@ -103,6 +103,18 @@ pub struct EventCursor {
     pub sequence: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CursorError {
+    #[error("expected session {expected}, received {received}")]
+    WrongSession {
+        expected: SessionId,
+        received: SessionId,
+    },
+    #[error("event sequence {received} does not follow {previous}")]
+    Discontinuous { previous: u64, received: u64 },
+}
+
 impl EventCursor {
     #[must_use]
     pub fn beginning(session_id: SessionId) -> Self {
@@ -110,6 +122,25 @@ impl EventCursor {
             session_id,
             sequence: 0,
         }
+    }
+
+    /// Accept exactly the next committed event in this session. A rejected
+    /// position leaves the last consumed prefix unchanged.
+    pub fn advance(&mut self, next: Self) -> Result<(), CursorError> {
+        if self.session_id != next.session_id {
+            return Err(CursorError::WrongSession {
+                expected: self.session_id.clone(),
+                received: next.session_id,
+            });
+        }
+        if self.sequence.checked_add(1) != Some(next.sequence) {
+            return Err(CursorError::Discontinuous {
+                previous: self.sequence,
+                received: next.sequence,
+            });
+        }
+        *self = next;
+        Ok(())
     }
 }
 
@@ -1016,6 +1047,52 @@ pub fn canonical_json(value: &impl Serialize) -> Result<Vec<u8>, ContractError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_requires_the_next_position_in_the_same_session() {
+        let session_id = SessionId::new();
+        let mut cursor = EventCursor::beginning(session_id.clone());
+        cursor
+            .advance(EventCursor {
+                session_id,
+                sequence: 1,
+            })
+            .unwrap();
+        let original = cursor.clone();
+        for sequence in [0, 1, 3, u64::MAX] {
+            assert!(matches!(
+                cursor.advance(EventCursor {
+                    sequence,
+                    ..original.clone()
+                }),
+                Err(CursorError::Discontinuous { .. }),
+            ));
+            assert_eq!(cursor, original);
+        }
+        assert!(matches!(
+            cursor.advance(EventCursor {
+                session_id: SessionId::new(),
+                sequence: 2,
+            }),
+            Err(CursorError::WrongSession { .. })
+        ));
+        assert_eq!(cursor, original);
+        cursor.sequence = u64::MAX;
+        let last = cursor.clone();
+        assert!(
+            cursor
+                .advance(EventCursor {
+                    sequence: 0,
+                    ..last.clone()
+                })
+                .is_err()
+        );
+        assert_eq!(cursor, last);
+        assert_eq!(
+            serde_json::from_slice::<EventCursor>(&serde_json::to_vec(&last).unwrap()).unwrap(),
+            last
+        );
+    }
 
     #[test]
     fn authentication_observation_contains_attribution_without_credential_state() {
