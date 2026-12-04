@@ -24,5 +24,8 @@ jobs:
         run: >-
           docker run --rm
           -v "$PWD/scripts/ci/diagnose-rust-stubs.sh:/diagnose.sh:ro"
+          -v "$PWD/Dockerfile:/source/Dockerfile:ro"
+          -v "$PWD/Dockerfile.alpine:/source/Dockerfile.alpine:ro"
+          -v "$PWD/Dockerfile.debian:/source/Dockerfile.debian:ro"
           "rust:${DIAGNOSTIC_RUST_VERSION}-bookworm"
           bash /diagnose.sh
