@@ -4,7 +4,7 @@ set -euo pipefail
 rustc --version
 cargo --version
 
-for mode in original previous-workaround full-fingerprints; do
+for mode in original previous-workaround cargo-clean layout-v2; do
   for layout in native explicit-target; do
     diagnostic_dir=$(mktemp -d)
     cd "$diagnostic_dir"
@@ -46,8 +46,14 @@ for mode in original previous-workaround full-fingerprints; do
       rm -rf "$diagnostic_target"/.fingerprint/zeroclaw-api-* \
         "$diagnostic_target"/deps/zeroclaw_api-* \
         "$diagnostic_target"/incremental/zeroclaw_api-*
-    elif [ "$mode" = full-fingerprints ]; then
-      find target -type d -name .fingerprint -exec sh -c 'find "$1" -mindepth 1 -maxdepth 1 -type d -exec rm -r "{}" +' sh '{}' \;
+    elif [ "$mode" = cargo-clean ]; then
+      clean_args=(--release -p zeroclaw -p zeroclaw-api -p zerocode)
+      if [ "$layout" = explicit-target ]; then
+        clean_args+=(--target x86_64-unknown-linux-gnu)
+      fi
+      cargo clean "${clean_args[@]}"
+    elif [ "$mode" = layout-v2 ]; then
+      rm -rf "$diagnostic_target"/build/zeroclaw-api
     fi
     echo '=== Fingerprints AFTER cleanup ==='
     find target -maxdepth 5 -type d -name '*zeroclaw*' | sort
