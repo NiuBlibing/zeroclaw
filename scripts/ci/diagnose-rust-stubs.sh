@@ -67,10 +67,15 @@ for mode in original layout-adapted; do
       source <(awk '
         /rm -rf target.*release\/build\/zeroclaw/ { capture = 1 }
         capture {
+          if (/^    && / && !/rm -rf/) exit
           sub(/^    && rm/, "    rm")
-          if (/&& *\\$/) { sub(/ && *\\$/, ""); print; exit }
-          print
+          final = /&& *\\$/
+          sub(/ && *\\$/, "")
+          sub(/\\$/, "")
+          printf "%s ", $0
+          if (final) exit
         }
+        END { print "" }
       ' "/source/$diagnostic_dockerfile")
     fi
     echo '=== Fingerprints AFTER cleanup ==='
