@@ -1,0 +1,55 @@
+name: Fork Docker cache cleanup benchmark
+
+on:
+  push:
+    branches: [investigate/rust100-stubs]
+    paths:
+      - .github/workflows/benchmark-stub-cleanup.yml
+      - scripts/ci/prepare-cache-benchmark.py
+      - scripts/ci/benchmark-stub-cleanup.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    if: github.repository == 'NiuBlibing/zeroclaw'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [native, explicit]
+        cleanup: [rm, clean-selected, clean-workspace]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Record runner and generate instrumented source Dockerfile
+        env:
+          BENCH_LAYOUT: ${{ matrix.layout }}
+          BENCH_CLEANUP: ${{ matrix.cleanup }}
+        run: |
+          lscpu
+          free -h
+          df -h /
+          python3 scripts/ci/prepare-cache-benchmark.py "$BENCH_LAYOUT" "$BENCH_CLEANUP"
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Build genuine sources twice using the same cleanup policy
+        run: |
+          set -o pipefail
+          mkdir -p benchmark-results
+          docker buildx build --progress=plain --platform linux/amd64 \
+            --file bench-generated/Dockerfile --target benchmark-results \
+            --output type=local,dest=benchmark-results . 2>&1 | tee benchmark-results/build.log
+      - name: Publish measurements
+        if: always()
+        run: |
+          if [ -f benchmark-results/result.json ]; then
+            python3 -m json.tool benchmark-results/result.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: cache-${{ matrix.layout }}-${{ matrix.cleanup }}
+          path: benchmark-results/
+          retention-days: 14
