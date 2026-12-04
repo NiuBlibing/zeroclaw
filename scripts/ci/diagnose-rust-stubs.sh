@@ -31,8 +31,8 @@ for mode in original previous-workaround full-fingerprints; do
     echo "=== $mode / $layout: prefetch ==="
     cargo build "${cargo_args[@]}"
     echo '=== Fingerprints and library artifacts BEFORE cleanup ==='
-    find "$diagnostic_target/.fingerprint" -maxdepth 1 -mindepth 1 -printf '%f\n' | sort
-    find "$diagnostic_target/deps" -maxdepth 1 -iname '*zeroclaw*' -printf '%f\n' | sort
+    find target -maxdepth 5 -type d | sort
+    find target -maxdepth 6 -iname '*zeroclaw*' -printf '%p\n' | sort
     # Same patterns as the production source Dockerfiles.
     rm -rf "$diagnostic_target"/.fingerprint/zeroclaw-* \
       "$diagnostic_target"/deps/zeroclaw-* \
@@ -47,10 +47,10 @@ for mode in original previous-workaround full-fingerprints; do
         "$diagnostic_target"/deps/zeroclaw_api-* \
         "$diagnostic_target"/incremental/zeroclaw_api-*
     elif [ "$mode" = full-fingerprints ]; then
-      find "$diagnostic_target/.fingerprint" -mindepth 1 -maxdepth 1 -type d -exec rm -r '{}' +
+      find target -type d -name .fingerprint -exec sh -c 'find "$1" -mindepth 1 -maxdepth 1 -type d -exec rm -r "{}" +' sh '{}' \;
     fi
     echo '=== Fingerprints AFTER cleanup ==='
-    find "$diagnostic_target/.fingerprint" -maxdepth 1 -mindepth 1 -printf '%f\n' | sort
+    find target -maxdepth 5 -type d -name '*zeroclaw*' | sort
     printf 'pub mod lifecycle { pub fn marker() {} }\npub mod jsonrpc { pub fn marker() {} }\n' \
       > crates/zeroclaw-api/src/lib.rs
     # COPY preserves older source mtimes while the stub has just been built.
