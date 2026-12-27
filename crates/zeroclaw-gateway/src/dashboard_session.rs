@@ -1525,6 +1525,10 @@ pub(crate) struct SessionWatch {
 }
 
 impl SessionWatch {
+    pub(crate) fn is_operator(&self) -> bool {
+        self.require_admin
+    }
+
     pub(crate) fn new(
         auth: Arc<DashboardAuth>,
         session: Arc<SessionAuth>,

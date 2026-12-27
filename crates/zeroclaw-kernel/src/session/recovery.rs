@@ -40,7 +40,7 @@ impl SessionCoordinator {
         let mut visited = std::collections::HashSet::from([stream]);
         while let Some(parent) = pending.pop() {
             let proof = verifier.verify_stream_loss(&parent, &self.head(&parent)?)?;
-            if proof.expected_codec != "session.evidence/v1" {
+            if proof.codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "session recovery requires ownership proof".into(),
                 ));
@@ -131,7 +131,7 @@ impl SessionCoordinator {
             }
             let through = owner.store.head(&stream)?;
             let evidence = verifier.verify_stream_loss(&stream, &through)?;
-            if evidence.expected_codec != "session.evidence/v1" {
+            if evidence.codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "recovery requires typed ownership evidence".into(),
                 ));

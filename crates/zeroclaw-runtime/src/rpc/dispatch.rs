@@ -48,6 +48,7 @@ use zeroclaw_api::jsonrpc::{
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
 use zeroclaw_api::runtime_status::{RuntimeConfigKind, RuntimeShellProfile};
 use zeroclaw_commands::{CommandSurface, commands_for_surface};
+use zeroclaw_kernel::ports::sop::{SopAuditHandle, SopEngineHandle};
 
 // The method table, wire types, notification names and protocol version are
 // the client-facing contract and live in `zeroclaw-rpc-proto`; the runtime
@@ -738,7 +739,7 @@ async fn save_and_publish_config_detached(
         .await
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config save failed: {e}")))?;
     commit
-        .publish_with_gateway_port(revision, snapshot, port)
+        .publish(revision, snapshot)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
     Ok(())
 }
@@ -1479,7 +1480,7 @@ impl PromptAdmission {
                             file.representation
                                 .validate()
                                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
-                            if file.representation.expected_codec != "session.bytes/v1" {
+                            if file.representation.codec != "session.bytes/v1" {
                                 return Err(rpc_err(
                                     INTERNAL_ERROR,
                                     "RPC recovered file codec unsupported",
@@ -2790,10 +2791,10 @@ impl RpcDispatcher {
         {
             return false;
         }
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return false;
         };
-        current_authority_under(lease, auth, Method::SessionPrompt).is_ok_and(|grants| {
+        current_authority_under(lease, &auth, Method::SessionPrompt).is_ok_and(|grants| {
             grants.admin
                 || (grants.permits(Resource::Files, Verb::Read)
                     && grants.permits(Resource::Sessions, Verb::Read)
@@ -5878,10 +5879,11 @@ impl RpcDispatcher {
                 initialize_mcp,
                 exclude_memory,
                 tui_env,
-                self.ctx.sop_engine.clone(),
-                self.ctx.sop_audit.clone(),
+                self.ctx.sop_engine.clone().map(SopEngineHandle::from),
+                self.ctx.sop_audit.clone().map(SopAuditHandle::from),
                 self.principal_tool_narrowing(),
                 Some(execution_capability),
+                None,
             ),
         )
         .await
@@ -6093,7 +6095,7 @@ impl RpcDispatcher {
             let mut message_count = 0;
             let mut seed_event = None;
             let mut plan = Vec::new();
-            let mut plan_persistence_failure = None;
+            let mut plan_persistence_failure: Option<PlanPersistenceFailure> = None;
             match chat_mode {
                 crate::rpc::types::ChatMode::Acp => {
                     // Reuse the data already loaded for cwd recovery on resume so the
@@ -7022,10 +7024,11 @@ impl RpcDispatcher {
                 false,
                 exclude_memory,
                 tui_env,
-                self.ctx.sop_engine.clone(),
-                self.ctx.sop_audit.clone(),
+                self.ctx.sop_engine.clone().map(SopEngineHandle::from),
+                self.ctx.sop_audit.clone().map(SopAuditHandle::from),
                 self.principal_tool_narrowing(),
                 Some(execution_capability),
+                None,
             ),
         )
         .await
@@ -7926,7 +7929,7 @@ impl RpcDispatcher {
 
         // All failures after queue admission must end the client's turn.
         // Finish this step and release its locks before sending a refusal.
-        let admitted = async {
+        let admitted_turn = async {
             // Resolve the canonical Agent only after admission and reconciliation.
             let agent = self
                 .ctx
@@ -7982,7 +7985,8 @@ impl RpcDispatcher {
             Ok((agent, model_provider, model, session_generation, checked))
         }
         .await;
-        let (agent, model_provider, model, session_generation, provider_turn) = match admitted {
+        let (agent, model_provider, model, session_generation, provider_turn) = match admitted_turn
+        {
             Ok(turn) => turn,
             Err(denied) => {
                 return Err(self
@@ -9216,6 +9220,7 @@ impl RpcDispatcher {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
         // Fence the current transport owner through queue insertion. Consumption
         // checks the revocable binding too, without contending on the global map.
@@ -10532,6 +10537,7 @@ impl RpcDispatcher {
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: None,
                     })
                     .collect();
                 self.ensure_session_incarnation(&req.session_id, expected_generation)
@@ -10568,6 +10574,7 @@ impl RpcDispatcher {
                     tool_name: None,
                     tool_input: None,
                     tool_output: None,
+                    created_at: None,
                 })
                 .collect();
             return to_result(SessionMessagesResult {
@@ -10656,6 +10663,7 @@ impl RpcDispatcher {
                 turn_id: active.map(|(id, _)| id.to_string()),
                 turn_started_at: None,
                 plan: self.ctx.sessions.get_plan(&req.session_id).await,
+                plan_persistence: None,
             });
         }
         if self.ctx.sessions.get_agent(&req.session_id).await.is_some() {
@@ -10697,38 +10705,6 @@ impl RpcDispatcher {
             });
         }
 
-        // Gateway/legacy sessions that are not live in the RPC session store
-        // retain their persisted-state fallback, read from exactly the chat
-        // row the resolver authorized. Chat and ACP sessions above must never
-        // use this metadata as a live-turn barrier.
-        let backend = self
-            .ctx
-            .session_backend
-            .as_ref()
-            .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Session persistence is disabled"))?;
-        if let Some(DurableSession::Chat { key }) = record.and_then(|r| r.durable) {
-            match backend.get_session_state(&key) {
-                Ok(Some(ss)) => {
-                    self.ensure_session_incarnation(&req.session_id, expected_generation)
-                        .await?;
-                    return to_result(SessionStateResult {
-                        session_id: req.session_id,
-                        state: ss.state,
-                        turn_id: ss.turn_id,
-                        turn_started_at: ss.turn_started_at.map(|t| t.to_rfc3339()),
-                        plan: None,
-                        plan_persistence: None,
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(rpc_err(
-                        INTERNAL_ERROR,
-                        format!("Failed to get session state: {e}"),
-                    ));
-                }
-            }
-        }
         Err(rpc_err(SESSION_NOT_FOUND, "Session not found"))
     }
 
@@ -11172,6 +11148,7 @@ impl RpcDispatcher {
             session_id: p.session_id,
             request_id: p.request_id,
             acknowledged,
+            retryable: Some(matches!(resolution, ApprovalResolution::ReceiverClosed)),
         })
     }
 
@@ -15588,6 +15565,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                 tool_name: None,
                 tool_input: None,
                 tool_output: None,
+                created_at: None,
             }),
             ConversationMessage::AssistantToolCalls {
                 text, tool_calls, ..
@@ -15604,6 +15582,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: None,
                     });
                 }
 
@@ -15627,6 +15606,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .unwrap_or_else(|_| Value::String(call.arguments.clone())),
                         ),
                         tool_output: None,
+                        created_at: None,
                     });
                 }
             }
@@ -15667,6 +15647,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .then(|| result.tool_name.clone()),
                             tool_input: None,
                             tool_output: Some(output),
+                            created_at: None,
                         });
                     }
                 }
@@ -16106,7 +16087,7 @@ fn map_plan_task_result<T>(
 }
 
 async fn load_plan_from_acp_store(
-    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    store: std::sync::Arc<zeroclaw_infra::session_repository::SessionRepository>,
     session_id: String,
 ) -> Result<Vec<zeroclaw_api::plan::PlanEntry>, PlanPersistenceFailure> {
     let result = tokio::task::spawn_blocking(move || store.get_plan(&session_id)).await;
@@ -16114,7 +16095,7 @@ async fn load_plan_from_acp_store(
 }
 
 async fn write_plan_to_acp_store(
-    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    store: std::sync::Arc<zeroclaw_infra::session_repository::SessionRepository>,
     session_id: String,
     entries: Vec<zeroclaw_api::plan::PlanEntry>,
 ) -> Result<(), PlanPersistenceFailure> {
@@ -16209,12 +16190,14 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             tool_name,
             arguments_summary,
             timeout_secs,
+            ..
         } => SessionUpdateEvent::ApprovalRequest {
             session_id: session_id.to_string(),
             request_id: request_id.clone(),
             tool_name: tool_name.clone(),
             arguments_summary: arguments_summary.clone(),
             timeout_secs: *timeout_secs,
+            allow_always: None,
         },
         TurnEvent::HistoryTrimmed {
             dropped_messages,

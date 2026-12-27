@@ -6353,6 +6353,7 @@ async fn run_draft_updater_with_leak_detection(
                     );
                 }
             }
+            StreamDelta::NarrationBoundary => {}
             StreamDelta::Status(text) => {
                 // Publish the completed narration turn through outbound policy
                 // before any progress edit, so the permanent send crosses the same
@@ -8315,6 +8316,43 @@ fn matrix_stream_reasoning(
     matrix_stream_reasoning_for_config(ctx.prompt_config.as_ref(), msg)
 }
 
+/// Effective reasoning visibility for channels that stream editable drafts.
+/// The channel-specific settings remain the source of truth; unsupported
+/// channels deliberately keep reasoning deltas hidden.
+fn stream_reasoning_for_config(
+    config: &zeroclaw_config::schema::Config,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> zeroclaw_config::schema::StreamReasoningMode {
+    use zeroclaw_config::schema::{StreamMode, StreamReasoningMode};
+    let Some(alias) = msg.channel_alias.as_deref() else {
+        return StreamReasoningMode::Off;
+    };
+    match msg.channel.as_str() {
+        "telegram" => {
+            config
+                .channels
+                .telegram
+                .get(alias)
+                .map_or(StreamReasoningMode::Off, |entry| {
+                    (entry.stream_mode == StreamMode::Partial)
+                        .then_some(entry.stream_reasoning)
+                        .unwrap_or(StreamReasoningMode::Off)
+                })
+        }
+        "slack" => config
+            .channels
+            .slack
+            .get(alias)
+            .map_or(StreamReasoningMode::Off, |entry| {
+                entry
+                    .stream_drafts
+                    .then_some(entry.stream_reasoning)
+                    .unwrap_or(StreamReasoningMode::Off)
+            }),
+        _ => StreamReasoningMode::Off,
+    }
+}
+
 fn matrix_draft_update_interval_ms_for_config(
     config: &zeroclaw_config::schema::Config,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -9833,6 +9871,7 @@ async fn process_channel_message_body_inner(
             .peek(&history_key)
             .is_some_and(|turns| !turns.is_empty())
     };
+    let starts_conversation = !had_prior_history;
 
     // Keep time as metadata so interrupted turns retain temporal context
     // without storing provider-only textual envelopes in message bodies.
@@ -9950,7 +9989,8 @@ async fn process_channel_message_body_inner(
             zeroclaw_runtime::agent::prompt::append_required_session_prompt_attachments(
                 &mut system_prompt,
                 &attachments,
-                ctx.prompt_config.resolved.max_system_prompt_chars,
+                ctx.prompt_config
+                    .effective_max_system_prompt_chars(&ctx.agent_alias),
             )?;
         }
     }
@@ -10400,6 +10440,7 @@ async fn process_channel_message_body_inner(
                             stream_draft_lines,
                             matrix_config,
                             matrix_alias,
+                            tool_status_mode,
                         ),
                     )
                     .await;
@@ -10436,6 +10477,9 @@ async fn process_channel_message_body_inner(
                             turn_flush_narration,
                             outbound_hooks,
                             outbound_channel,
+                            None,
+                            stream_reasoning,
+                            tool_status_mode,
                             rx,
                         ),
                     )
@@ -10694,6 +10738,7 @@ async fn process_channel_message_body_inner(
                         activated_tools: ctx.activated_tools.as_ref(),
                         model_switch_callback: None,
                         receipt_generator: ctx.receipt_generator.as_ref(),
+                        live_sop_interactive: false,
                     },
                     ResolvedRuntimeKnobs {
                         max_tool_iterations: ctx.max_tool_iterations,
@@ -11486,14 +11531,6 @@ async fn process_channel_message_body_inner(
                     let suppress = suppress_voice_override.unwrap_or(false);
                     let mut send_msg = SendMessage::new(&delivered_response, &delivery_recipient)
                         .in_thread(msg.thread_ts.clone());
-                    send_msg.attachments = turn_route
-                        .as_ref()
-                        .map(|route| route.attachments.clone())
-                        .unwrap_or_default();
-                    send_msg.locations = turn_route
-                        .as_ref()
-                        .map(|route| route.locations.clone())
-                        .unwrap_or_default();
                     if suppress {
                         send_msg = send_msg.suppress_voice();
                     } else if force_voice_override {
@@ -11524,40 +11561,6 @@ async fn process_channel_message_body_inner(
                         let message = SendMessage::new(&delivered_response, &delivery_recipient)
                             .force_voice()
                             .in_thread(msg.thread_ts.clone());
-                        let mut message = message.with_attachments(
-                            turn_route
-                                .as_ref()
-                                .map(|route| route.attachments.clone())
-                                .unwrap_or_default(),
-                        );
-                        message.locations = turn_route
-                            .as_ref()
-                            .map(|route| route.locations.clone())
-                            .unwrap_or_default();
-                        session_history::deliver(
-                            native_history.as_ref(),
-                            &native_turn_id,
-                            channel.name(),
-                            &delivery_recipient,
-                            &delivered_response,
-                            channel.send_final(&message),
-                        )
-                        .await
-                        .map(|()| ReplyDelivery::Complete)
-                    } else if let Some(route) = turn_route.as_ref().filter(|route| {
-                        !route.attachments.is_empty() || !route.locations.is_empty()
-                    }) {
-                        let _ = session_history::cancel_draft(
-                            channel.as_ref(),
-                            &delivery_recipient,
-                            draft_id,
-                        )
-                        .await;
-                        let mut message =
-                            SendMessage::new(&delivered_response, &delivery_recipient)
-                                .with_attachments(route.attachments.clone())
-                                .in_thread(msg.thread_ts.clone());
-                        message.locations = route.locations.clone();
                         session_history::deliver(
                             native_history.as_ref(),
                             &native_turn_id,
@@ -11691,14 +11694,6 @@ async fn process_channel_message_body_inner(
                     let suppress = suppress_voice_override.unwrap_or(false);
                     let mut send_msg = SendMessage::reply_to(&msg, &delivered_response)
                         .with_cancellation(cancellation_token.clone());
-                    send_msg.attachments = turn_route
-                        .as_ref()
-                        .map(|route| route.attachments.clone())
-                        .unwrap_or_default();
-                    send_msg.locations = turn_route
-                        .as_ref()
-                        .map(|route| route.locations.clone())
-                        .unwrap_or_default();
                     if suppress {
                         send_msg = send_msg.suppress_voice();
                     } else if force_voice_override {
@@ -17319,6 +17314,7 @@ async fn assemble_channel_agent_tools(
                         caller_allowed: None,
                         connect_mcp: true,
                         connect_peripherals: true,
+                        interactive: false,
                         exclude_memory: false,
                         // Channel listeners (Telegram, Slack, ...) do not transport an
                         // ACP file attachment, so `deliver_file` is dropped here; only
@@ -17703,8 +17699,12 @@ pub async fn start_channels_with_history(
             canvas_store.clone(),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine
+                .clone()
+                .map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+            sop_audit
+                .clone()
+                .map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
             Some(config_arc.clone()),
             Some(authority.execution_capability()),
         )?;

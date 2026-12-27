@@ -232,7 +232,7 @@ where
             );
             let turn = guard
                 .turn_streamed_with_steering_state(
-                    &prompt,
+                    &prompt.content,
                     event_tx,
                     Some(cancel_clone),
                     steering_rx.as_mut(),

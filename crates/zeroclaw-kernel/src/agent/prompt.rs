@@ -1,3 +1,5 @@
+pub(crate) const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "history";
+
 use crate::agent::personality;
 use crate::identity;
 use crate::ports::skills::Skill;
@@ -10,6 +12,16 @@ use std::fmt::Write;
 use std::path::Path;
 use zeroclaw_config::schema::IdentityConfig;
 use zeroclaw_providers::ChatMessage;
+
+/// Returns whether text contains the structured session-prompt tool envelope.
+/// This is intentionally conservative: ordinary prose is not treated as a tool call.
+pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    (lower.contains("session_prompt") || lower.contains("session-prompt"))
+        && (lower.contains("tool_call")
+            || lower.contains("tool call")
+            || lower.contains("arguments"))
+}
 
 /// Closed identifier supplied by a trusted interaction client. The identifier
 /// selects host-owned descriptive semantics; it never carries prompt prose or

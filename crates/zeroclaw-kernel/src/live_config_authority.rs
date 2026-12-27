@@ -12,6 +12,50 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
+/// The listening socket stays in the gateway crate. Its accept loop owns
+/// the socket lifetime. A retained commit cannot keep a retired port open.
+pub trait GatewayPortOwner: Send + Sync {
+    fn bound_port(&self) -> Option<u16>;
+    /// Bind the candidate while the current socket still serves. Returning
+    /// None means the existing explicit reload path is required. An error
+    /// refuses the edit, and its text goes to the log, not to the client.
+    /// Activation is synchronous and must return false if its listener was
+    /// retired.
+    fn prepare(self: Arc<Self>, config: &Config) -> Result<Option<GatewayPortActivation>>;
+}
+
+pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
+
+/// Whether the gateway port is all that differs. A mixed edit may require new
+/// middleware or authorization or may already retire this generation, so it
+/// waits for the reload as a whole.
+pub fn only_gateway_port_changed(current: &Config, candidate: &Config) -> bool {
+    current.gateway.port != candidate.gateway.port
+        && Config::semantic_changed_paths(current, candidate)
+            .is_ok_and(|paths| paths == [["gateway", "port"]])
+}
+
+/// The running gateway could not take over the requested port, so the edit was
+/// refused before saving. Every config writer returns this localized text to
+/// its client. The cause goes only to the log.
+#[derive(Debug)]
+pub struct GatewayPortUnavailable {
+    port: u16,
+}
+
+impl std::fmt::Display for GatewayPortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::get_required_cli_string_with_args(
+            "gateway-port-unavailable",
+            &[("port", &self.port.to_string())],
+        ))
+    }
+}
+
+impl std::error::Error for GatewayPortUnavailable {}
+
+type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
+
 mod history;
 pub use history::{AgentHistoryAdmission, AgentHistoryAuthority};
 
@@ -152,7 +196,7 @@ impl LiveConfigAuthority {
 
     /// The caller holds the live-session map through this synchronous read.
     /// Visibility filtering must not retire another caller's live targets.
-    pub(crate) fn application_status_for_sessions(
+    pub fn application_status_for_sessions(
         &self,
         current: impl Fn(&ConfigApplicationTarget) -> bool,
         visible: impl Fn(&ConfigApplicationTarget) -> bool,
@@ -162,7 +206,7 @@ impl LiveConfigAuthority {
         results.status(self.live.published_revision(), visible)
     }
 
-    pub(crate) fn complete_application(
+    pub fn complete_application(
         &self,
         revision: zeroclaw_config::live::ConfigRevision,
         target: &ConfigApplicationTarget,
@@ -1504,7 +1548,7 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
-    pub(crate) fn register_application(
+    pub fn register_application(
         &mut self,
         target: ConfigApplicationTarget,
         paths: Vec<Vec<String>>,

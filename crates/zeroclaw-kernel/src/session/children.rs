@@ -141,7 +141,7 @@ impl SessionCoordinator {
             }
             let proof = verifier
                 .verify_stream_loss(&request.stream_id, &owner.store.head(&request.stream_id)?)?;
-            if proof.expected_codec != "session.evidence/v1" {
+            if proof.codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "child recovery requires ownership proof".into(),
                 ));

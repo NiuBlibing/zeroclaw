@@ -98,6 +98,16 @@ pub async fn handle_catalog_models(
     .into_response()
 }
 
+pub(crate) fn supports_draft_catalog_uri(
+    provider: &str,
+    fields: &[zeroclaw_runtime::quickstart::FieldDescriptor],
+) -> bool {
+    matches!(
+        provider,
+        "custom" | "lmstudio" | "llamacpp" | "sglang" | "vllm" | "osaurus" | "litellm"
+    ) && fields.iter().any(|field| field.key == "uri")
+}
+
 fn error_response(err: ConfigApiError) -> Response {
     let status = axum::http::StatusCode::from_u16(err.code.http_status())
         .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
@@ -517,9 +527,11 @@ fn picker_items_for(
         | Section::EmbeddingRoutes => {
             PickerDispatch::Items(one_tier_alias_map_picker(cfg, section.as_str()))
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
-            PickerDispatch::DirectForm
-        }
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => PickerDispatch::DirectForm,
     }
 }
 
@@ -1116,7 +1128,11 @@ async fn select_section(
             };
             (prefix, selection_changed || defaults_changed)
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => {
             return error_response(
                 ConfigApiError::new(
                     ConfigApiCode::PathNotFound,

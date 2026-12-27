@@ -175,10 +175,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
     }
 
     async fn maybe_create_skill_from_turn(&self, request: SkillCreationRequest<'_>) {
-        let tool_calls = super::creator::extract_tool_calls_from_history(
-            request.history,
-            request.known_tool_names,
-        );
+        let tool_calls = super::creator::extract_tool_calls_from_history(request.history);
         if tool_calls.len() < 2 {
             return;
         }

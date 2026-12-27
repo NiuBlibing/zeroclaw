@@ -2059,6 +2059,94 @@ pub fn image_marker_dispositions(messages: &[ChatMessage]) -> Vec<ImageMarkerDis
         .collect()
 }
 
+/// Compatibility name for the structured attachment accounting API used by
+/// the kernel. The value is still computed from typed attachments; legacy
+/// marker parsing remains confined to the provider boundary.
+pub type AttachmentDisposition = ImageMarkerDisposition;
+
+pub fn attachment_dispositions(messages: &[ChatMessage]) -> Vec<AttachmentDisposition> {
+    image_marker_dispositions(messages)
+}
+
+pub fn count_image_attachments(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .zip(attachment_dispositions(messages))
+        .filter(|(_, disposition)| *disposition == AttachmentDisposition::Normalized)
+        .map(|(message, _)| message_image_count(message))
+        .sum()
+}
+
+pub fn count_latest_user_image_attachments(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user" && !is_tool_result_message(message))
+        .map(message_image_count)
+        .unwrap_or(0)
+}
+
+pub async fn count_latest_user_resolvable_image_attachments(
+    messages: &[ChatMessage],
+    remote_allowed: bool,
+    path_allowed: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+) -> usize {
+    let Some(message) = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user" && !is_tool_result_message(message))
+    else {
+        return 0;
+    };
+    let mut inline = 0;
+    let mut candidates = Vec::new();
+    let mut overflow = 0;
+    for reference in message_image_references(message) {
+        if reference.starts_with("data:") {
+            if split_base64_image_data_uri(&reference, MAX_ENCODED_IMAGE_PAYLOAD_BYTES).is_ok() {
+                inline += 1;
+            }
+        } else if reference.starts_with("http://") || reference.starts_with("https://") {
+            if remote_allowed {
+                inline += 1;
+            }
+        } else if !Path::new(&reference).is_absolute() {
+            // Relative paths are not resolvable without a workspace policy.
+        } else if candidates.len() < MAX_RESOLVABILITY_CANDIDATES {
+            candidates.push(PathBuf::from(reference));
+        } else {
+            overflow += 1;
+        }
+    }
+    if candidates.is_empty() {
+        return inline + overflow;
+    }
+    let candidate_count = candidates.len();
+    let probe = tokio::task::spawn_blocking(move || {
+        candidates
+            .iter()
+            .filter(|path| path_allowed(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file()))
+            .count()
+    });
+    let probed = match probe.await {
+        Ok(count) => count,
+        Err(_) => candidate_count,
+    };
+    inline + probed + overflow
+}
+
+pub fn omit_image_attachments(message: &ChatMessage) -> ChatMessage {
+    let mut result = message.clone();
+    let original_count = result.attachments.len();
+    result
+        .attachments
+        .retain(|attachment| attachment.kind != AttachmentKind::Image);
+    if result.attachments.len() != original_count {
+        result.append_note(MEDIA_PLACEHOLDER);
+    }
+    result
+}
+
 fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
     // A declared carrier empties its attachment list at the fixed position;
     // the body was never scanned, so it stays verbatim. Every other carrier

@@ -183,6 +183,7 @@ pub struct ResolvedAgentExecution<'a> {
     pub observer: &'a dyn Observer,
     /// Suppress stderr output (subagents/reviews run silent).
     pub silent: bool,
+    pub live_sop_interactive: bool,
     /// Approval policy + back-channel; `None` for paths that never prompt.
     pub approval: Option<&'a ApprovalManager>,
     /// The agent's filesystem policy, applied by the no-vision image-marker
@@ -242,6 +243,7 @@ pub struct ResolvedIo<'a> {
     pub tools_registry: &'a ScopedToolRegistry,
     pub observer: &'a dyn Observer,
     pub silent: bool,
+    pub live_sop_interactive: bool,
     pub approval: Option<&'a ApprovalManager>,
     /// Filesystem policy for the no-vision image-marker gate; `None` on
     /// configless (test) paths. See [`ResolvedAgentExecution::security`].
@@ -285,6 +287,7 @@ impl<'a> ResolvedAgentExecution<'a> {
             tools_registry: io.tools_registry,
             observer: io.observer,
             silent: io.silent,
+            live_sop_interactive: io.live_sop_interactive,
             approval: io.approval,
             security: io.security,
             multimodal_config: io.multimodal_config,

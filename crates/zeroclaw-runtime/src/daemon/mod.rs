@@ -834,6 +834,8 @@ pub async fn run_with_authority(
     // gateway starts and bound once this generation's RPC context exists;
     // the gateway's connect waits for that bind.
     let inproc_connector = crate::rpc::inproc::InprocConnector::new(channels_cancel.child_token());
+    let gateway_sessions =
+        zeroclaw_infra::gateway_session::GatewaySessionCoordination::for_gateway();
 
     // THE certificate audit logger for this daemon iteration. Built once
     // here and shared through RpcContext so enrollment, in-band renewal
@@ -935,6 +937,7 @@ pub async fn run_with_authority(
                 let start = gateway_start.clone();
                 let live_config_authority = gateway_live_config_authority.clone();
                 let authority = gateway_authority.clone();
+                let gateway_sessions = gateway_sessions.clone();
                 let (readiness_attempt, readiness_reporter) =
                     StartupReadinessAttempt::gateway(gateway_readiness_tx.clone());
                 let readiness_reporter = gateway_start_hook_reporter(
@@ -953,6 +956,7 @@ pub async fn run_with_authority(
                         Some(reload_controls),
                         Some(tui_reg),
                         Some(authority),
+                        Some(gateway_sessions),
                         readiness_reporter,
                     )
                     .await

@@ -657,12 +657,9 @@ async fn persist_and_swap_prepared(
         .next_revision()
         .map_err(|e| error_response(config_commit_admission_error(e)))?;
     let config_path = new_config.config_path.clone();
-    let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
-        error_response(ConfigApiError::new(
-            ConfigApiCode::ValidationFailed,
-            error.to_string(),
-        ))
-    })?;
+    // Gateway port handoff is owned by the daemon listener. The config commit
+    // only persists the requested value; a supervised reload applies it.
+    let port_applied = false;
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop

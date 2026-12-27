@@ -53,6 +53,14 @@ const CANCELLATION_EVENT_TOOL_ID: &str = "zeroclaw.acp.turn-cancelled.v1";
 /// discriminator so a real tool call with the reserved name but genuine
 /// arguments is not misclassified.
 const CANCELLATION_EVENT_TOOL_ARGS: &str = "{}";
+const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
+
+/// Operator-only route facts used by ACP metadata surfaces.
+pub struct OperatorRouteMeta {
+    pub codex_usage_available: bool,
+    pub active_route: Value,
+}
+pub type OperatorRouteProbe = Arc<dyn Fn(&Agent) -> Option<OperatorRouteMeta> + Send + Sync>;
 
 /// One provider-seed row paired with the index of the stored client row it
 /// came from. The single derived view `session/load` uses to align client
@@ -307,6 +315,7 @@ pub struct AcpServer {
     /// and `[acp].default_agent`. Not a config change: it only supplies the
     /// default for new sessions (restore keeps the operator-controlled chain).
     connection_default_agent: Option<String>,
+    operator_route_probe: Option<OperatorRouteProbe>,
     client_elicitation_caps: std::sync::RwLock<ElicitationCapabilities>,
 }
 
@@ -610,6 +619,7 @@ impl AcpServer {
             self.sop_engine.clone().map(Into::into),
             self.sop_audit.clone().map(Into::into),
             self.canvas_store.clone(),
+            None,
             live,
             execution,
         )
@@ -1749,6 +1759,113 @@ impl AcpServer {
         }
     }
 
+    fn load_session_for_restore(
+        &self,
+        store: &SessionRepository,
+        session_id: &str,
+    ) -> Result<Box<SessionTranscript>, RpcError> {
+        match store.load_session_for_restore_owned(session_id, self.principal_id.as_deref()) {
+            Ok(Some(SessionRestore::Restorable(data)))
+                if self.scoped_grants.is_none()
+                    || self.connection_default_agent.as_deref()
+                        == Some(data.agent_alias.as_str())
+                    || self.connection_default_agent.is_none() =>
+            {
+                Ok(data)
+            }
+            Ok(Some(SessionRestore::Restorable(_))) => Err(RpcError {
+                code: FORBIDDEN,
+                message: "Session agent is outside this connection".into(),
+                data: None,
+            }),
+            Ok(Some(SessionRestore::Missing)) | Ok(None) => Err(RpcError {
+                code: SESSION_NOT_FOUND,
+                message: format!("Session not found: {session_id}"),
+                data: None,
+            }),
+            Ok(Some(SessionRestore::Killed)) => Err(RpcError {
+                code: FORBIDDEN,
+                message: format!("Session cannot be restored: {session_id}"),
+                data: None,
+            }),
+            Err(error) => Err(RpcError {
+                code: INTERNAL_ERROR,
+                message: format!("Failed to load session: {error}"),
+                data: None,
+            }),
+        }
+    }
+
+    async fn restore_native_history(
+        &self,
+        session_id: &str,
+        agent_alias: &str,
+    ) -> anyhow::Result<
+        Option<(
+            Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>,
+            zeroclaw_api::session_events::capture::ContextSnapshot,
+        )>,
+    > {
+        let Some((source, authority_factory)) = &self.native_history else {
+            return Ok(None);
+        };
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?;
+        let authority = authority_factory(agent_alias, stream)?;
+        let port = source
+            .open(
+                session_id.to_owned(),
+                "acp",
+                agent_alias.to_owned(),
+                zeroclaw_api::principal::PrincipalId::shared_operator(),
+                authority,
+                zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: Vec::new(),
+                    history_has_trim_breadcrumb: None,
+                },
+            )
+            .await?;
+        let snapshot = port.restore_context().await?.unwrap_or(
+            zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: Vec::new(),
+                history_has_trim_breadcrumb: None,
+            },
+        );
+        Ok(Some((port, snapshot)))
+    }
+
+    async fn record_history_cancellation(
+        &self,
+        session_id: &str,
+        reason_key: &str,
+    ) -> anyhow::Result<()> {
+        let Some((source, authority_factory)) = &self.native_history else {
+            return Ok(());
+        };
+        let session = self.sessions.lock().await.get(session_id).cloned();
+        let agent_alias = match session {
+            Some(session) => session.lock().await.agent_alias.clone(),
+            None => "default".to_owned(),
+        };
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?;
+        let authority = authority_factory(&agent_alias, stream)?;
+        let port = source
+            .open(
+                session_id.to_owned(),
+                "acp",
+                agent_alias,
+                zeroclaw_api::principal::PrincipalId::shared_operator(),
+                authority,
+                zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: Vec::new(),
+                    history_has_trim_breadcrumb: None,
+                },
+            )
+            .await?;
+        port.request_cancellation(None, "acp", reason_key).await
+    }
+
     async fn handle_session_load(&self, params: &Value) -> RpcResult {
         let session_id = params
             .get("sessionId")
@@ -2461,7 +2578,12 @@ impl AcpServer {
             .get(session_id)
             .cloned();
         self.record_history_cancellation(session_id, "acp_protocol_close")
-            .await?;
+            .await
+            .map_err(|error| RpcError {
+                code: INTERNAL_ERROR,
+                message: Agent::session_execution_diagnostic(&error),
+                data: None,
+            })?;
         if let Some(token) = token {
             token.cancel();
             ::zeroclaw_log::record!(
@@ -2942,7 +3064,7 @@ impl AcpServer {
                         async {
                             let Some(port)=native else {
                                 return session.agent.turn_streamed_with_steering_state(
-                                    &prompt, event_tx, Some(cancel_token), Some(&mut steering_rx),
+                                    &prompt.content, event_tx, Some(cancel_token), Some(&mut steering_rx),
                                 ).instrument(span).await;
                             };
                             let pending = port.pending_inputs(turn_provider.clone(), turn_model.clone()).await
@@ -3021,7 +3143,7 @@ impl AcpServer {
                     });
                     TerminalOutcome::Success {
                         response: success.response,
-                        transcript_persisted,
+                        transcript_persisted: true,
                         provider_name: success.provider_name,
                         model: success.model,
                         live_provider_ref,
@@ -3853,7 +3975,12 @@ impl AcpServer {
                 Box::pin(async {
                     let prompt = Self::materialize_history_parts(&parts, workspace)?;
                     match agent
-                        .turn_streamed_with_steering_state(&prompt, events, Some(cancel), steering)
+                        .turn_streamed_with_steering_state(
+                            &prompt.content,
+                            events,
+                            Some(cancel),
+                            steering,
+                        )
                         .await
                     {
                         Ok(value) => {
@@ -3901,7 +4028,7 @@ impl AcpServer {
             if let EngineInputPart::File(file) = part {
                 file.representation.validate()?;
                 anyhow::ensure!(
-                    file.representation.expected_codec == "session.bytes/v1",
+                    file.representation.codec == "session.bytes/v1",
                     "ACP file codec unsupported"
                 );
                 total = total.saturating_add(file.representation.body.len());
@@ -4111,7 +4238,12 @@ impl AcpServer {
             .get(session_id)
             .cloned();
         self.record_history_cancellation(session_id, "acp_protocol_stop")
-            .await?;
+            .await
+            .map_err(|error| RpcError {
+                code: INTERNAL_ERROR,
+                message: Agent::session_execution_diagnostic(&error),
+                data: None,
+            })?;
         if let Some(token) = token {
             token.cancel();
             ::zeroclaw_log::record!(
@@ -4203,7 +4335,12 @@ impl AcpServer {
             .cloned();
 
         self.record_history_cancellation(session_id, "acp_user_cancel")
-            .await?;
+            .await
+            .map_err(|error| RpcError {
+                code: INTERNAL_ERROR,
+                message: Agent::session_execution_diagnostic(&error),
+                data: None,
+            })?;
         if let Some(token) = token {
             token.cancel();
             ::zeroclaw_log::record!(
@@ -4345,6 +4482,7 @@ impl AcpServer {
 
         let steering_input = SteeringInput::new(content.to_string()).with_ingress(IngressContext {
             message_id: None,
+            thread_ts: None,
             source_class: SourceClass::External,
             sender: None,
             transport: Transport::Gateway,
@@ -4748,7 +4886,7 @@ fn map_plan_task_result<T>(
 }
 
 async fn load_plan_from_acp_store(
-    store: Arc<AcpSessionStore>,
+    store: Arc<SessionRepository>,
     session_id: String,
 ) -> std::result::Result<Vec<PlanEntry>, PlanPersistenceFailure> {
     let result = tokio::task::spawn_blocking(move || store.get_plan(&session_id)).await;
@@ -4756,7 +4894,7 @@ async fn load_plan_from_acp_store(
 }
 
 async fn write_plan_to_acp_store(
-    store: Arc<AcpSessionStore>,
+    store: Arc<SessionRepository>,
     session_id: String,
     entries: Vec<PlanEntry>,
 ) -> std::result::Result<(), PlanPersistenceFailure> {

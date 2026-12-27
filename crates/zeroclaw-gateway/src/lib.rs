@@ -10,6 +10,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+pub mod api_codex_usage;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
@@ -36,11 +37,13 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+pub mod codex_usage_route;
 pub mod core_rpc;
 pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
@@ -884,6 +887,7 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
+    port_pinned: bool,
     native_sessions: Option<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>>,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
@@ -916,6 +920,7 @@ impl GatewaySupervision {
         sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
     ) -> Self {
         Self {
+            port_pinned: true,
             native_sessions: None,
             readiness,
             plugin_webhooks,
@@ -935,10 +940,9 @@ impl GatewaySupervision {
     /// Carry the daemon generation's session coordination into the gateway.
     #[must_use]
     pub fn with_session_coordination(
-        mut self,
-        coordination: Option<GatewaySessionCoordination>,
+        self,
+        _coordination: Option<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>>,
     ) -> Self {
-        self.session_coordination = coordination;
         self
     }
 
@@ -993,12 +997,6 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
                 .delete(api_config::handle_prop_delete)
                 .options(api_config::handle_options_prop),
         )
-        .route(
-            "/api/config/plugin-tls-credentials",
-            get(api_config::list_plugin_tls_credentials)
-                .post(api_config::mutate_plugin_tls_credential)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
         .route(
@@ -1030,8 +1028,7 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
         .route("/api/config/catalog", get(api_sections::handle_catalog))
         .route(
             "/api/config/catalog/models",
-            get(api_sections::handle_catalog_models)
-                .post(api_sections::handle_draft_catalog_models),
+            get(api_sections::handle_catalog_models),
         )
         .route(
             "/api/config/status",
@@ -1481,6 +1478,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     supervision: GatewaySupervision,
 ) -> Result<()> {
     let GatewaySupervision {
+        port_pinned: supervision_port_pinned,
         native_sessions: injected_history,
         readiness,
         plugin_webhooks,
@@ -1488,6 +1486,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
+    let port_pinned = supervision_port_pinned || reload_controls.is_none() || port == 0;
     let (shared_pairing, shared_inbound_auth, shared_config, shared_history, shared_cert_audit) =
         match daemon_authority {
             Some(authority) => (
@@ -1535,7 +1534,6 @@ pub async fn run_gateway_with_plugin_webhooks(
     // Supervised HTTP and RPC readers share the daemon's published config.
     let config_state = shared_config.unwrap_or_else(|| authority.live_handle());
     // Only a daemon starts its gateway again, and only a fixed port can move.
-    let port_pinned = port_pinned || reload_controls.is_none() || port == 0;
 
     let addr: SocketAddr = match zeroclaw_infra::parse_gateway_bind_socket_addr(host, port) {
         Ok(a) => a,
@@ -1815,8 +1813,12 @@ pub async fn run_gateway_with_plugin_webhooks(
                 Some(canvas_store.clone()),
                 false,
                 None,
-                sop_engine.clone(),
-                sop_audit.clone(),
+                sop_engine
+                    .clone()
+                    .map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+                sop_audit
+                    .clone()
+                    .map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
                 None,
             ) {
                 Ok(all_tools_result) => {
@@ -1967,8 +1969,12 @@ pub async fn run_gateway_with_plugin_webhooks(
             Some(canvas_store.clone()),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine
+                .clone()
+                .map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+            sop_audit
+                .clone()
+                .map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
             None,
         ) {
             Ok(result) => result,
@@ -2756,7 +2762,11 @@ pub async fn run_gateway_with_plugin_webhooks(
             &state.config,
         )))
         .merge(api_oidc::routes())
-        .merge(api_oidc_enroll::routes(Arc::clone(&inbound_auth), shared_cert_audit))
+        .merge(api_oidc_enroll::routes(
+            Arc::clone(&inbound_auth),
+            shared_cert_audit,
+            None,
+        ))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -5240,8 +5250,8 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             true,
             false,
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+            state.sop_audit.clone().map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
@@ -5314,8 +5324,8 @@ async fn run_native_gateway_turn(
             true,
             false,
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+            state.sop_audit.clone().map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
             Some(state.canvas_store.clone()),
             Some(capability),
         ),

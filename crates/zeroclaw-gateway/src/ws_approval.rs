@@ -285,6 +285,7 @@ impl Channel for WsApprovalChannel {
             request_id: request_id.clone(),
             tool_name: request.tool_name.clone(),
             arguments_summary: request.arguments_summary.clone(),
+            arguments: request.raw_arguments.clone(),
             timeout_secs: self.timeout.as_secs(),
         };
         let send_prompt = async { self.event_tx.send(event).await.map_err(anyhow::Error::new) };

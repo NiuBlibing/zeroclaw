@@ -257,6 +257,7 @@ impl Agent {
                         zeroclaw_api::model_provider::ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         model,

@@ -42,7 +42,7 @@ impl EngineSession {
                 let previous=page.events.iter().find_map(|event|match &event.body.data {
                     EventData::FileUsed {representation_ref,..}=>Some(representation_ref),_=>None
                 }).ok_or_else(||SessionError::StoreUnhealthy("file receipt missing rendition".into()))?;
-                if previous.expected_codec != file.representation.expected_codec {
+                if previous.expected_codec != file.representation.codec {
                     return Err(SessionError::InvalidAdmission("file rendition retry conflict".into()));
                 }
                 let PayloadRead::Present(recorded)=owner.store.read_payload(&previous.payload_id)? else {

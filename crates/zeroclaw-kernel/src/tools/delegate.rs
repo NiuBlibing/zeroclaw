@@ -694,10 +694,19 @@ pub(crate) struct IndependentTargetTools {
     /// `tool_search` tool was registered), threaded into the sub-agent turn loop.
     activated_handle: Option<Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
     workspace_dir: PathBuf,
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
 }
 
 impl DelegateTool {
+    /// The scoped assembler may hand a shared MCP registry to a delegate.
+    /// Delegate construction in this branch does not retain a second registry;
+    /// the parent registry remains the canonical owner, so this binding is a
+    /// compatibility no-op for the common assembled path.
+    pub(crate) fn bind_mcp_registry(
+        &self,
+        _registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>,
+    ) {
+    }
     /// Canonical tool name. Referenced by `REENTRANT_AGENT_TOOLS` so a
     /// rename cannot desync the two.
     pub const NAME: &'static str = "delegate";
@@ -1651,19 +1660,15 @@ impl DelegateTool {
     ) -> anyhow::Result<(Box<dyn ModelProvider>, String, String)> {
         if let Some(config) = config.or(self.root_config.as_deref()) {
             let binding = self.target_binding();
-            let zeroclaw_providers::factory::SessionModelProvider {
-                provider,
-                provider_ref: provider_name,
-                model: model_name,
-                ..
-            } = crate::agent::agent::build_session_model_provider_with_capabilities(
-                &binding.capabilities,
-                config,
-                agent_name,
-                model_provider,
-                None,
-                binding.principal.as_ref(),
-            )?;
+            let (provider, provider_name, model_name, _) =
+                crate::agent::agent::build_session_model_provider_with_capabilities(
+                    &binding.capabilities,
+                    config,
+                    agent_name,
+                    model_provider,
+                    None,
+                    binding.principal.as_ref(),
+                )?;
             return Ok((provider, provider_name, model_name));
         }
         // A delegate bound to supplied capabilities resolves targets only
@@ -1920,6 +1925,7 @@ impl DelegateTool {
                 sop_audit: None,
                 live_config: self.live_config.clone(),
                 execution_capability: self.execution_capability.clone(),
+                acp_sessions: None,
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
@@ -1935,7 +1941,7 @@ impl DelegateTool {
         )?;
         let target_workspace = config.agent_workspace_dir(agent_name);
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(config, agent_name)
+            crate::ports::skills::skill_port().load_skills_for_agent(config, agent_name)
         } else {
             Vec::new()
         };
@@ -1955,6 +1961,7 @@ impl DelegateTool {
                 acp_delivery: false,
                 list_deferred_mcp_specs: false,
                 emit_assembly_logs: true,
+                interactive: false,
                 // Delegate: targets are short-lived independent chat
                 // sessions with no cross-turn reuse contract, so the
                 // per-call `connect_all` is the correct choice. The
@@ -3903,6 +3910,8 @@ impl DelegateTool {
                 principal_id: current_tool_loop_session_id(),
                 started_at: started_at.clone(),
                 finished_at: None,
+                session_id: None,
+                execution_epoch: 0,
             })
             .await
         {
@@ -4036,7 +4045,7 @@ impl DelegateTool {
         // Captured here and restored inside the task: a background delegation
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -4075,7 +4084,7 @@ impl DelegateTool {
                 parent_thread_id,
                 scope_delegate_session_id(
                     parent_session_id,
-                    crate::sop::active_scope::with_inherited_headless_step_scope(
+                    crate::ports::sop::with_inherited_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
                         // fresh per-task collector; nothing appends to the launching
@@ -4389,7 +4398,7 @@ impl DelegateTool {
         // target runs on its own spawned task, which does not inherit the SOP
         // step scope this call was made under. Fanning work out must not widen
         // it any more than backgrounding it does.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
 
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
@@ -4530,7 +4539,7 @@ impl DelegateTool {
                         inherited_budget,
                         TOOL_LOOP_THREAD_ID.scope(
                             thread_scope,
-                            crate::sop::active_scope::with_inherited_headless_step_scope(
+                            crate::ports::sop::with_inherited_step_scope(
                                 step_scope,
                                 scope_delegate_session_id(session_id, async move {
                                     crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
@@ -5264,7 +5273,7 @@ impl DelegateTool {
         sub_tools: &[Box<dyn Tool>],
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
     ) -> Option<String> {
         self.build_enriched_system_prompt_from_config(
@@ -5293,7 +5302,7 @@ impl DelegateTool {
         hidden_builtin_names: Option<&HashSet<String>>,
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
         inject_memory: bool,
     ) -> Option<String> {
@@ -5302,27 +5311,17 @@ impl DelegateTool {
             self.resolve_loop_runtime_from_config(config, agent_alias, agent_config);
         let agent_config = &resolved_agent_config;
 
-        let resolved_skills: Vec<crate::skills::Skill>;
-        let skills: &[crate::skills::Skill] = match skills_override {
+        let resolved_skills: Vec<crate::ports::skills::Skill>;
+        let skills: &[crate::ports::skills::Skill] = match skills_override {
             Some(s) => s,
             None => {
-                let bundle_dirs =
-                    self.resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles);
-                resolved_skills = if bundle_dirs.is_empty() {
-                    let default_dir = crate::skills::skills_dir(workspace_dir);
-                    crate::skills::load_skills_from_directory(&default_dir, false).0
-                } else {
-                    bundle_dirs
-                        .into_iter()
-                        .flat_map(|dir| {
-                            crate::skills::load_skills_from_directory(
-                                &workspace_dir.join(dir),
-                                false,
-                            )
-                            .0
-                        })
-                        .collect()
-                };
+                let bundle_dirs = self
+                    .resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
+                resolved_skills = crate::ports::skills::skill_port()
+                    .load_skills_from_workspace(workspace_dir, &bundle_dirs);
                 &resolved_skills
             }
         };
@@ -5362,6 +5361,7 @@ impl DelegateTool {
             skills,
             skills_prompt_mode: agent_config.resolved.prompt_injection_mode,
             identity_config: None,
+            identity_snapshot: None,
             interaction: None,
             dispatcher_instructions: &dispatcher_instructions,
             sends_native_tool_specs: sends_native_tool_specs && !prompt_tools.is_empty(),
@@ -5540,7 +5540,7 @@ impl DelegateTool {
             });
             let approval_manager = Some(match target_mode {
                 DelegateExecutionMode::Bounded => {
-                    ApprovalManager::for_bounded_non_interactive(target_risk_profile)
+                    ApprovalManager::for_bounded_non_interactive(target_risk_profile, &[])
                 }
                 DelegateExecutionMode::Independent if approval_route.is_some() => {
                     ApprovalManager::for_non_interactive_backchannel(target_risk_profile)
@@ -5564,7 +5564,7 @@ impl DelegateTool {
             // The target's canonical skills (Some for independent), so the prompt's SkillsSection
             // describes exactly the assembled skill tools rather than the local bundle resolver's
             // narrower view. None for bounded delegation (local resolution).
-            let mut sub_skills: Option<Vec<crate::skills::Skill>> = None;
+            let mut sub_skills: Option<Vec<crate::ports::skills::Skill>> = None;
             let mut sub_tools: crate::tools::scoped::ScopedToolRegistry = match target_mode {
                 DelegateExecutionMode::Independent => {
                     let Some(config) = target_config.or(self.root_config.as_deref()) else {
@@ -5828,6 +5828,7 @@ impl DelegateTool {
                                 acp_delivery: false,
                                 list_deferred_mcp_specs: false,
                                 emit_assembly_logs: false,
+                                interactive: false,
                                 mcp_registry: None,
                             },
                             construction,
@@ -5854,7 +5855,7 @@ impl DelegateTool {
             // knows about the step. Handing work to another agent is not a way to
             // run what the step denied — including the SOP control tools, which
             // would otherwise let the target drive the very run it is a step of.
-            if let Some(scope) = crate::sop::active_scope::active_headless_step_scope() {
+            if let Some(scope) = crate::ports::sop::active_step_scope() {
                 let names: Vec<String> = sub_tools.iter().map(|t| t.name().to_string()).collect();
                 let excluded = scope.excluded(&names);
                 sub_tools.retain(|tool| {
@@ -6010,6 +6011,7 @@ impl DelegateTool {
                             temperature: effective_temperature,
                         },
                         ResolvedIo {
+                            live_sop_interactive: false,
                             tools_registry: &sub_tools,
                             observer: loop_observer,
                             silent: true,
@@ -9824,6 +9826,7 @@ mod tests {
             acp_delivery: false,
             list_deferred_mcp_specs: false,
             emit_assembly_logs: false,
+            interactive: false,
             mcp_registry: None,
         })
         .await
@@ -12320,7 +12323,7 @@ mod tests {
             let mut parent: Vec<Arc<dyn Tool>> = canonical
                 .iter()
                 .map(|tool| {
-                    let definition: crate::skills::SkillTool = serde_json::from_value(json!({
+                    let definition: crate::ports::skills::SkillTool = serde_json::from_value(json!({
                     "name": tool.name(), "description": "captured memory alias", "kind": "builtin"
                 })).unwrap();
                     Arc::new(crate::tools::SkillBuiltinTool::new(
@@ -12818,7 +12821,7 @@ target = "memory_recall"
             .expect("nonempty agents construct the real delegate")
         };
         let delegate = build(owned);
-        let spec: crate::skills::SkillTool = serde_json::from_value(json!({
+        let spec: crate::ports::skills::SkillTool = serde_json::from_value(json!({
             "name":"tasks", "description":"fixture", "kind":"builtin", "target":"delegate"
         }))
         .unwrap();
@@ -12995,7 +12998,7 @@ target = "memory_recall"
                 "{control:?}"
             );
         }
-        let spec: crate::skills::SkillTool = serde_json::from_value(json!({
+        let spec: crate::ports::skills::SkillTool = serde_json::from_value(json!({
             "name":"tasks", "description":"fixture", "kind":"builtin", "target":"delegate"
         }))
         .unwrap();
@@ -15873,7 +15876,7 @@ target = "memory_recall"
         let config = root_config.agents.get("alpha").unwrap().clone();
         let workspace = std::env::temp_dir();
         let tools: Vec<Box<dyn Tool>> = vec![];
-        let skills = vec![crate::skills::Skill {
+        let skills = vec![crate::ports::skills::Skill {
             name: "deploy".into(),
             description: "Release safely".into(),
             description_localizations: Default::default(),
@@ -20767,7 +20770,7 @@ command = "echo hi"
             ))),
             _tmp.path().to_path_buf(),
         ));
-        let alias = crate::skills::SkillTool {
+        let alias = crate::ports::skills::SkillTool {
             name: "apply".into(),
             description: "Apply a shared SOP proposal".into(),
             kind: "builtin".into(),
@@ -23495,6 +23498,7 @@ command = "rm independent-delegate-marker"
                         acp_delivery: false,
                         list_deferred_mcp_specs: false,
                         emit_assembly_logs: false,
+                        interactive: false,
                         mcp_registry: None,
                     },
                 )

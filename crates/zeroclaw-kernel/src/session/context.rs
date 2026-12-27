@@ -193,7 +193,7 @@ impl SessionCoordinator {
             let binding = if let Some(turn) = &turn {
                 owner.turn_execution_binding(&stream, &branch, turn)?
             } else if let Some(binding) = execution_binding {
-                if binding.expected_codec != "session.execution-binding/v1" {
+                if binding.codec != "session.execution-binding/v1" {
                     return Err(SessionError::InvalidAdmission("maintenance binding codec mismatch".into()));
                 }
                 let reference = StoredPayloadRef::from(&binding);

@@ -2,6 +2,7 @@ use crate::cron::store::{
     RunCompletionAction, persist_manual_run_result, persist_run_completion_state,
     persist_run_result,
 };
+use crate::cron::types::persistence_ties_output;
 use crate::cron::{
     CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
     clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
@@ -122,6 +123,7 @@ pub struct ManualCronRunResult {
     pub duration_ms: i64,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+    pub delivery: Option<DeliveryDisposition>,
 }
 
 /// How the configured delivery attempt for a run resolved — the delivery
@@ -383,6 +385,7 @@ async fn run_manual_job_inner(
                         duration_ms: (finished_at - started_at).num_milliseconds(),
                         started_at,
                         finished_at,
+                        delivery: None,
                     };
                 }
                 return ManualCronRunResult {
@@ -393,6 +396,7 @@ async fn run_manual_job_inner(
                     duration_ms: 0,
                     started_at,
                     finished_at: Utc::now(),
+                    delivery: None,
                 };
             }
         };
@@ -470,6 +474,7 @@ async fn run_manual_job_inner(
         duration_ms,
         started_at,
         finished_at,
+        delivery: Some(outcome.delivery),
     }
 }
 
@@ -1708,6 +1713,7 @@ async fn persist_job_result(
                 job_state_at,
                 &outcome.status,
                 Some(&outcome.output),
+                persistence_ties_output("not_bound"),
                 RunCompletionAction::Disable,
             ) {
                 ::zeroclaw_log::record!(
@@ -1727,6 +1733,7 @@ async fn persist_job_result(
                 job_state_at,
                 &outcome.status,
                 Some(&outcome.output),
+                persistence_ties_output("not_bound"),
                 action,
             ) {
                 ::zeroclaw_log::record!(
@@ -1932,6 +1939,7 @@ async fn run_job_command_with_runtime_and_timeout(
         security,
         &job.command,
         approved,
+        &config.agent_workspace_dir(&job.agent_alias),
     ) {
         Ok(shell) => shell,
         Err(error) => return (false, error.to_string()),

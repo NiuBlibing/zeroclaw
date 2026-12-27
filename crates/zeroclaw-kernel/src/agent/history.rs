@@ -109,6 +109,11 @@ pub fn estimate_system_floor_tokens(history: &[ChatMessage]) -> usize {
 }
 
 #[must_use]
+pub fn system_floor_within_budget(system_floor: usize, context_token_budget: usize) -> bool {
+    context_token_budget == 0 || system_floor < context_token_budget
+}
+
+#[must_use]
 pub fn context_floor_remediation(system_floor: usize, budget: usize) -> String {
     let floor_s = system_floor.to_string();
     let budget_s = budget.to_string();
@@ -506,4 +511,57 @@ mod tests {
         assert_eq!(result.elided_bytes, 0);
         assert_eq!(result.output, "small result");
     }
+}
+
+/// Legacy interactive history compatibility used only while an entry point
+/// migrates to the native session event store. New durable writes should use
+/// the session host; these helpers preserve the old call shape for callers
+/// that have not been cut over yet.
+pub fn load_interactive_session_history(
+    path: &std::path::Path,
+    fallback_system_prompt: &str,
+) -> anyhow::Result<Vec<ChatMessage>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut history = if let Ok(history) = serde_json::from_str::<Vec<ChatMessage>>(&text) {
+        history
+    } else {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<ChatMessage>(line).ok())
+            .collect()
+    };
+    if history.is_empty() || history.first().is_none_or(|m| m.role != "system") {
+        history.insert(0, ChatMessage::system(fallback_system_prompt));
+    }
+    Ok(history)
+}
+
+pub fn load_interactive_session_history_with_crumb(
+    path: &std::path::Path,
+    fallback_system_prompt: &str,
+) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
+    let history = load_interactive_session_history(path, fallback_system_prompt)?;
+    let crumb = history.iter().skip_while(|m| m.role == "system").any(|m| {
+        m.role == "user"
+            && m.content == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
+    });
+    Ok((history, crumb))
+}
+
+pub fn save_interactive_session_history(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+) -> anyhow::Result<()> {
+    save_interactive_session_history_with_crumb(path, history, false)
+}
+
+pub fn save_interactive_session_history_with_crumb(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+    _crumb: bool,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec(history)?)?;
+    Ok(())
 }

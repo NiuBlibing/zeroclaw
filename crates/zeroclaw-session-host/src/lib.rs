@@ -20,6 +20,10 @@ use zeroclaw_kernel::session::{
     SessionCoordinator,
     engine::{EngineSession, EngineSessionAuthority, EngineSessionSource},
 };
+
+/// Compatibility name for channel/runtime callers. The source remains the
+/// kernel-owned engine boundary; this is only a type alias.
+pub type SessionSource = dyn EngineSessionSource;
 mod seed;
 
 type SessionOwner = Arc<tokio::sync::Mutex<Option<Arc<SessionCoordinator>>>>;
@@ -352,6 +356,20 @@ impl NativeSessionHub {
             )))
         }))
     }
+}
+
+/// Scope all channel work with the authenticated native session source. The
+/// source is task-local execution context; it does not create another store.
+pub async fn scope_session_source<F: std::future::Future>(
+    source: Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>,
+    future: F,
+) -> F::Output {
+    zeroclaw_kernel::session::engine::scope_engine_session_source(source, future).await
+}
+
+/// Return the source bound to the current engine task, if any.
+pub fn current_session_source() -> Option<Arc<dyn EngineSessionSource>> {
+    zeroclaw_kernel::session::engine::current_engine_session_source()
 }
 
 /// Offline metadata commands use the same configured installation upgrade as

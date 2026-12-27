@@ -100,7 +100,7 @@ fn recovery_prompt(
             EngineInputPart::File(file) => {
                 anyhow::ensure!(
                     file.registration["source"] == "gateway_attachment"
-                        && file.representation.expected_codec == "session.attachment-reference/v1",
+                        && file.representation.codec == "session.attachment-reference/v1",
                     "gateway_recovery_file_unsupported"
                 );
                 attachments.push(serde_json::from_slice(&file.representation.body)?);
@@ -165,12 +165,12 @@ pub(crate) async fn recover_pending(
         let engine = async {
             if let Some(token) = &cancellation {
                 let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-                let turn = agent.turn_streamed(&prompt, events, Some(token.clone()));
+                let turn = agent.turn_streamed(&prompt.content, events, Some(token.clone()));
                 let (result, ()) =
                     tokio::join!(turn, async { while receiver.recv().await.is_some() {} });
                 result.map(|(response, _)| response)
             } else {
-                agent.turn(&prompt).await
+                agent.turn(&prompt.content).await
             }
         };
         let turn = input.turn_id.clone();
@@ -483,7 +483,7 @@ impl GatewayAuthority {
             .map_err(|error| SessionError::InvalidAdmission(error.to_string()))?;
         value["authentication"] = serde_json::to_value(observation)
             .map_err(|error| SessionError::InvalidAdmission(error.to_string()))?;
-        Ok(PayloadRecord::json(&binding.expected_codec, &value).map_err(AppendError::from)?)
+        Ok(PayloadRecord::json(&binding.codec, &value).map_err(AppendError::from)?)
     }
 }
 

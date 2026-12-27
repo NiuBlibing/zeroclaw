@@ -24,6 +24,13 @@ pub fn sanitize_session_key(key: &str) -> String {
         .collect()
 }
 
+/// Whether a caller supplied an id that is safe to use as a native session
+/// identity without lossy normalization. Native history keeps the id itself;
+/// memory-only callers may still use [`sanitize_session_key`].
+pub fn is_canonical_session_key(key: &str) -> bool {
+    !key.is_empty() && sanitize_session_key(key) == key
+}
+
 /// Canonical memory-session identifier for a client session ID.
 ///
 /// Every entry point must pass this same identifier to

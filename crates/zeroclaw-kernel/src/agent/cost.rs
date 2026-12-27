@@ -27,6 +27,15 @@ pub struct TurnUsage {
     pub last_input_tokens: u64,
 }
 
+impl TurnUsage {
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.cost_usd == 0.0
+    }
+    pub fn complete_cost(&self) -> Option<f64> {
+        Some(self.cost_usd)
+    }
+}
+
 pub fn build_model_provider_pricing(config: &Config) -> ModelProviderPricing {
     let mut pricing: ModelProviderPricing = HashMap::new();
 

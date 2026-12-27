@@ -2175,7 +2175,7 @@ pub fn provider_runtime_options_for_bare_family(
     }
 }
 
-fn create_resilient_model_provider_from_ref_with_model_override(
+pub fn create_resilient_model_provider_from_ref_with_model_override(
     config: &zeroclaw_config::schema::Config,
     name: &str,
     api_key: Option<&str>,

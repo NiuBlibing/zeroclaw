@@ -902,6 +902,7 @@ impl DiscordChannel {
                         wire,
                         ComponentIntent::Approval {
                             token: token.to_string(),
+                            registration_id: uuid::Uuid::nil(),
                             decision: *decision,
                         },
                     );
@@ -3142,7 +3143,7 @@ impl Channel for DiscordChannel {
                                             &interaction_channel,
                                         ).await;
                                         let prompt = match intent {
-                                            Some(ComponentIntent::Approval { token, decision }) => {
+                                            Some(ComponentIntent::Approval { token, decision, .. }) => {
                                                 let resolution = crate::util::resolve_pending_approval(
                                                     &pending_approvals,
                                                     &token,
@@ -8881,7 +8882,9 @@ mod tests {
         )
         .await;
         match intent {
-            Some(ComponentIntent::Approval { token, decision }) => {
+            Some(ComponentIntent::Approval {
+                token, decision, ..
+            }) => {
                 let resolution = crate::util::resolve_pending_approval(
                     pending_approvals,
                     &token,
@@ -8908,6 +8911,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::nil(),
                 decision,
             },
         );
@@ -8943,6 +8947,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::nil(),
                 decision,
             },
         );
@@ -9099,6 +9104,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::nil(),
                 decision,
             },
         );
@@ -9146,6 +9152,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::nil(),
                 decision,
             },
         );
@@ -9199,6 +9206,7 @@ mod tests {
                     cid.encode().unwrap(),
                     ComponentIntent::Approval {
                         token: token.to_string(),
+                        registration_id: uuid::Uuid::nil(),
                         decision: *decision,
                     },
                 );
@@ -9210,6 +9218,7 @@ mod tests {
                 got,
                 Some(ComponentIntent::Approval {
                     token: token.to_string(),
+                    registration_id: uuid::Uuid::nil(),
                     decision: *decision,
                 }),
                 "each button resolves to its server-bound decision"

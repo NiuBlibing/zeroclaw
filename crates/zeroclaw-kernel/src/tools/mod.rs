@@ -9066,3 +9066,18 @@ mod native_memory_binding_tests {
         );
     }
 }
+
+/// Compatibility marker for legacy ACP tool assembly. ACP execution now uses
+/// the native session event store; this value carries no independent storage.
+#[derive(Clone)]
+pub struct AcpSessionReadView {
+    pub(crate) agent_alias: String,
+}
+
+impl AcpSessionReadView {
+    pub fn new<T>(_store: std::sync::Arc<T>, agent_alias: &str) -> Self {
+        Self {
+            agent_alias: agent_alias.to_owned(),
+        }
+    }
+}

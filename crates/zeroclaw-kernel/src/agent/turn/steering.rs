@@ -81,6 +81,10 @@ impl SteeringInput {
         self.ingress.as_ref()
     }
 
+    pub fn into_text(self) -> String {
+        self.message.content
+    }
+
     pub fn text(&self) -> &str {
         &self.message.content
     }

@@ -15,6 +15,7 @@ pub(crate) enum ApprovalGateOutcome {
     Deny(ToolExecutionOutcome),
     Replace(ToolExecutionOutcome),
     Cancelled,
+    Error(anyhow::Error),
 }
 
 /// Run the approval flow for one tool call (upstream loop body, approval

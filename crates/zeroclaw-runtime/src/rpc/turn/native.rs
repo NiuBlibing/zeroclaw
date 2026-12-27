@@ -52,8 +52,12 @@ impl NativeTurnBinding {
                     admit(agent)?;
                 }
                 let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-                let turn =
-                    agent.turn_streamed_with_steering_state(&prompt, events, Some(cancel), None);
+                let turn = agent.turn_streamed_with_steering_state(
+                    &prompt.content,
+                    events,
+                    Some(cancel),
+                    None,
+                );
                 let (result, ()) =
                     tokio::join!(turn, async { while receiver.recv().await.is_some() {} });
                 result

@@ -5,6 +5,7 @@
 //! transport forwards the summary without rebuilding it from raw arguments.
 
 use super::{AppState, gateway_cancel_key, register_cancel_token, remove_cancel_token_if_current};
+use crate::api_codex_usage as usage;
 use crate::ws_approval::{
     PendingApprovals, WsApprovalChannel, WsApprovalReply, new_pending_approvals,
     record_rejected_reply, resolve_approval_reply,
@@ -68,6 +69,7 @@ pub(crate) fn add_trim_to_done(display: &ContextDisplay, done: &mut serde_json::
 fn gateway_steering_input(content: zeroclaw_api::model_provider::ChatMessage) -> SteeringInput {
     SteeringInput::new(content).with_ingress(IngressContext {
         message_id: None,
+        thread_ts: None,
         source_class: SourceClass::External,
         sender: None,
         transport: Transport::Gateway,
@@ -292,244 +294,27 @@ pub async fn handle_ws_chat(
         .session
         .as_ref()
         .map(|watch| watch.history_admission());
-    ws.on_upgrade(move |socket| {
-        crate::dashboard_session::scope_history(
-            history,
-            Box::pin(handle_socket(
-                socket,
-                state,
-                agent_alias,
-                session_id,
-                session_name,
-                session_cwd,
-                caller,
-            )),
-        )
-    });
-    // Usage travels only on the live socket; the HTTP upgrade is not cacheable.
+    let mut response = ws
+        .on_upgrade(move |socket| {
+            crate::dashboard_session::scope_history(
+                history,
+                Box::pin(handle_socket(
+                    socket,
+                    state,
+                    agent_alias,
+                    session_id,
+                    session_name,
+                    session_cwd,
+                    caller,
+                )),
+            )
+        })
+        .into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
-}
-
-/// Run the canonical-key + atomic-ownership-claim gate for an incoming
-/// WS connection's session ID. Mirrors the gate used by the RPC `chat`
-/// mode (see `dispatch.rs`).
-///
-/// - A caller-controlled session id must be canonical
-///   (`[A-Za-z0-9_-]+`). Otherwise distinct raw ids (`alpha.beta` vs
-///   `alpha/beta`) collapse onto the same persistence key while the
-///   client sees two distinct sessions, sharing one transcript,
-///   ownership record, and memory scope.
-/// - Ownership is recorded atomically (compare-and-set) before any
-///   history load so a caller cannot reassign the owner of an existing
-///   session and then read another agent's transcript. The WS path
-///   rejects `Conflict` and `NeedsMigration` outright; the trusted
-///   migration CLI (`migrate session-ownership`) is the only path
-///   allowed to attach ownership to a non-empty ownerless session.
-///
-/// On success returns `Ok(())` (ownership claimed); on failure returns
-/// the JSON error frame the caller should write back before closing.
-///
-/// The id is the connection's already-resolved identity — the query value, or
-/// the UUID minted during the handshake when the query omits one — so the gate
-/// never has to invent a key the caller would not use.
-fn gate_ws_session_claim(
-    session_id: &str,
-    agent_alias: &str,
-    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
-) -> Result<(), serde_json::Value> {
-    if !zeroclaw_api::session_keys::is_canonical_session_key(session_id) {
-        return Err(serde_json::json!({
-            "type": "error",
-            "code": "INVALID_SESSION_ID",
-            "message":
-                "session_id must contain only [A-Za-z0-9_-] and be non-empty",
-        }));
-    }
-    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
-    match backend.claim_session_agent_alias(&session_key, agent_alias) {
-        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Claimed) => Ok(()),
-        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Conflict(owner)) => {
-            Err(serde_json::json!({
-                "type": "error",
-                "code": "SESSION_OWNED_BY_OTHER_AGENT",
-                "message": format!(
-                    "Session belongs to agent '{owner}', not '{agent_alias}'"
-                ),
-            }))
-        }
-        Ok(zeroclaw_infra::session_backend::ClaimOutcome::NeedsMigration) => {
-            Err(serde_json::json!({
-                "type": "error",
-                "code": "SESSION_NEEDS_MIGRATION",
-                "message":
-                    "Cannot resume session: ownerless session has unowned \
-                     history; run `migrate session-ownership` to adopt",
-            }))
-        }
-        // Backend without ownership tracking: fail closed on both admission
-        // paths (WS and RPC). Even an empty session is rejected —
-        // a persistent connection under such a backend cannot safely adopt
-        // an unowned identity, so accepting it would carry the same
-        // cross-agent isolation gap for any session resumed over it.
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Err(serde_json::json!({
-            "type": "error",
-            "code": "BACKEND_UNSUPPORTED_OWNERSHIP",
-            "message": "Cannot resume session: backend does not track agent ownership",
-        })),
-        Err(e) => Err(serde_json::json!({
-            "type": "error",
-            "code": "INTERNAL_ERROR",
-            "message": format!("Failed to claim session ownership: {e}"),
-        })),
-    }
-}
-
-/// Data a WS handshake carries past identity resolution into the turn loop.
-struct WsStarted {
-    session_key: String,
-    stored_messages: Vec<zeroclaw_api::model_provider::ChatMessage>,
-    /// The alias generation the handshake's ownership claim ran under. The
-    /// socket refuses to build or run if that alias is replaced first.
-    handshake_generation: u64,
-}
-
-/// Starts a WS session: atomic ownership claim, history load, name resolution,
-/// then the `session_start` greeting, in that order. Returns the transcript
-/// state the caller needs to restore, together with the alias generation the
-/// claim ran under. The claim runs before any history load so a
-/// caller-controlled id can never reassign an owner and read another agent's
-/// transcript (`gate_ws_session_claim` fails closed for cross-agent and
-/// ownerless-non-empty cases). The greeting is sent unconditionally here —
-/// before the first client frame is read — so a client never has to send
-/// anything to receive its session identity.
-async fn send_ws_session_start<S>(
-    sender: &mut S,
-    state: &crate::AppState,
-    session_id: &str,
-    agent_alias: &str,
-    session_name: Option<&str>,
-    session_generation: u64,
-    handshake_guard: Option<crate::session_queue::SessionGuard>,
-    operator_route: Option<&OperatorRoute>,
-) -> Result<WsStarted, serde_json::Value>
-where
-    S: SinkExt<Message> + Unpin,
-{
-    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
-    // Hold lifecycle admission for the short window in which this handshake
-    // reads the incarnation, claims the session, and loads its transcript.
-    // A committed delete advances the alias generation before its cleanup
-    // clears the stored ownership; without this reservation a handshake that
-    // started inside that window would capture the *new* generation, still
-    // claim the old owner, and load the previous incarnation's transcript.
-    // The later first-frame comparison would pass because recreating the alias
-    // does not advance the generation again. The reservation is released
-    // before the socket waits for its first frame.
-    let admission = match state.agent_lifecycle.reserve_admission(agent_alias) {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            return Err(serde_json::json!({
-                "type": "error",
-                "message": error.to_string(),
-                "code": "AGENT_LIFECYCLE_UNAVAILABLE"
-            }));
-        }
-    };
-    // With the reservation held, delete cannot begin and the generation
-    // cannot advance, so this is the incarnation the claim below runs under.
-    let handshake_generation = state.agent_lifecycle.alias_generation(agent_alias);
-    let mut resumed = false;
-    let mut message_count = 0usize;
-    let mut stored_messages = Vec::new();
-    let mut effective_name: Option<String> = None;
-    if let Some(ref backend) = state.session_backend {
-        if handshake_guard.is_some() {
-            if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
-                return Err(
-                    serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
-                );
-            }
-            gate_ws_session_claim(session_id, agent_alias, backend.as_ref())?;
-        } else if backend
-            .get_session_agent_alias(&session_key)
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(agent_alias)
-        {
-            return Err(
-                serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
-            );
-        }
-        // An unreadable transcript must not become an empty session that a
-        // later turn persists over the existing history.
-        let messages = match backend.try_load(&session_key) {
-            Ok(messages) => messages,
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "session_key": session_key,
-                            "error": format!("{}", e),
-                        })),
-                    "Failed to load WS session transcript; refusing to open with unverified history"
-                );
-                return Err(serde_json::json!({
-                    "type": "error",
-                    "message": "session restore unavailable; retry the connection",
-                    "code": "SESSION_RESTORE_UNAVAILABLE"
-                }));
-            }
-        };
-        if !messages.is_empty() {
-            message_count = messages.len();
-            stored_messages = messages;
-            resumed = true;
-        }
-        if let Some(ref name) = session_name
-            && !name.is_empty()
-        {
-            let _ = backend.set_session_name(&session_key, name);
-            effective_name = Some(name.to_string());
-        }
-        if effective_name.is_none() {
-            effective_name = backend.get_session_name(&session_key).unwrap_or(None);
-        }
-    }
-    // The claim and history load are complete; do not hold the deletion fence
-    // across the greeting write or the first-frame wait.
-    if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
-        return Err(
-            serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
-        );
-    }
-    drop(handshake_guard);
-    drop(admission);
-    let mut session_start = serde_json::json!({
-        "type": "session_start",
-        "session_id": session_id,
-        "resumed": resumed,
-        "message_count": message_count,
-    });
-    if let Some(name) = effective_name {
-        session_start["name"] = serde_json::Value::String(name);
-    }
-    attach_operator_route(&mut session_start, operator_route);
-    let _ = sender
-        .send(Message::Text(session_start.to_string().into()))
-        .await;
-    Ok(WsStarted {
-        session_key,
-        stored_messages,
-        handshake_generation,
-    })
-    .into_response()
 }
 
 fn live_agent_takes_turns(state: &AppState, alias: &str) -> bool {
@@ -989,6 +774,17 @@ async fn handle_socket(
     let mut resumed = false;
     let mut message_count: usize = 0;
     let mut effective_name: Option<String> = None;
+    let mut cold_route = session_watch
+        .as_ref()
+        .filter(|watch| {
+            usage::operator(&state.pairing, auth_subject.as_deref(), watch.is_operator())
+        })
+        .map(|_| {
+            (
+                configured_route(&config, &agent_alias),
+                state.config.revision(),
+            )
+        });
 
     if state.native_sessions.is_some() {
         let restored = async {
@@ -1198,8 +994,8 @@ async fn handle_socket(
             false,
             // The gateway WebSocket turn does not transport ACP file attachments.
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(zeroclaw_kernel::ports::sop::SopEngineHandle::from),
+            state.sop_audit.clone().map(zeroclaw_kernel::ports::sop::SopAuditHandle::from),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
@@ -1726,6 +1522,7 @@ async fn handle_socket(
                         tool_name,
                         arguments_summary,
                         timeout_secs,
+                        ..
                     } => serde_json::json!({
                         "type": "approval_request",
                         "request_id": request_id,
@@ -2135,69 +1932,10 @@ async fn process_chat_message(
             return false;
         }
     }
-    let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
-    let mut session_prompt_owner = None;
-    let attachments = if session_prompts_enabled {
-        let Some(backend) = state.session_backend.as_ref() else {
-            let _ = sender
-                .send(Message::Text(
-                    serde_json::json!({
-                        "type": "error",
-                        "message": "Persistent session prompts are enabled but the chat session backend is unavailable.",
-                        "code": "SESSION_PROMPT_LOAD_FAILED",
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
-            return false;
-        };
-        let snapshot = zeroclaw_infra::session_prompts::admit_session_prompt_snapshot(
-            backend.as_ref(),
-            session_key,
-        );
-        match snapshot {
-            Ok(snapshot) => {
-                session_prompt_owner = Some(snapshot.owner);
-                snapshot.rendered
-            }
-            Err(error) => {
-                record_session_prompt_load_failure(session_key, &error);
-                let _ = sender
-                    .send(Message::Text(
-                        serde_json::json!({
-                            "type": "error",
-                            "message": "Failed to load persistent session prompts; the turn was not started.",
-                            "code": "SESSION_PROMPT_LOAD_FAILED",
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
-                return false;
-            }
-        }
-    } else {
-        String::new()
-    };
-    // Refresh once before the primary turn. Changes made by a prompt tool in
-    // this turn are deliberately picked up only by the next turn.
-    agent.set_session_prompt_attachments(attachments);
-
-    // Derive the best-effort admission snapshot before this function marks a
-    // turn running. Its caller already published the cancellation handle after
-    // queue admission; a construction error still leaves no started turn.
-    let session_prompt_tools_allowed = session_prompts_enabled && state.session_backend.is_some();
-    let session_prompt_budget =
-        match websocket_session_prompt_budget(session_prompt_tools_allowed, || {
-            agent.session_prompt_budget()
-        }) {
-            Ok(budget) => budget,
-            Err(error) => {
-                let _ = send_ws_turn_failure(sender, &error, None, None).await;
-                return false;
-            }
-        };
+    // Session prompt attachments are represented by the native session event
+    // stream. This WebSocket path does not materialize legacy backend rows; the
+    // next turn observes the canonical session context through `native`.
+    agent.set_session_prompt_attachments(String::new());
 
     let (turn_alias, turn_provider, turn_model) = agent.attribution_fields();
     let provider_label = turn_provider.clone();
@@ -2286,7 +2024,7 @@ async fn process_chat_message(
                     cost_tracking_context.clone(),
                     agent
                         .turn_streamed_with_steering_state(
-                            &content_owned,
+                            &content_owned.content,
                             event_tx,
                             Some(cancel_token.as_ref().clone()),
                             Some(&mut steering_rx),
@@ -2585,6 +2323,7 @@ async fn process_chat_message(
                                     tool_name,
                                     arguments_summary,
                                     timeout_secs,
+                                    ..
                                 } = event {
                                     if client_gone {
                                         // Nobody is attached to answer: drop the parked
@@ -2638,6 +2377,7 @@ async fn process_chat_message(
                                         tool_name,
                                         arguments_summary,
                                         timeout_secs,
+                                        ..
                                     } => {
                                         if client_gone {
                                             drop(pending_approvals.lock().remove(&request_id));
